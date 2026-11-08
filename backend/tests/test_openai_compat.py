@@ -13,6 +13,8 @@ def _default_student_is_1(monkeypatch):
     from app.config import settings
 
     monkeypatch.setattr(settings, "openedx_default_student_id", 1)
+    # Auth off unless a test enables it, whatever the local .env says.
+    monkeypatch.setattr(settings, "provider_api_key", "")
 
 
 @pytest.fixture(autouse=True)
@@ -880,3 +882,102 @@ async def test_requests_of_different_students_do_not_cancel_each_other(
         assert [m["content"] for m in session.message_history] == ["Hola", "".join(tokens)]
         assert "interrupted" not in session.message_history[1]
     assert gamification.award_xp.await_count == 2
+
+
+API_KEY = "test-provider-key"
+
+
+@pytest.fixture
+def api_key_required(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "provider_api_key", API_KEY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("headers", [
+    {},
+    {"Authorization": "Bearer wrong-key"},
+    {"Authorization": API_KEY},  # no Bearer scheme
+    {"Authorization": f"Basic {API_KEY}"},
+], ids=["missing", "wrong", "no-scheme", "basic"])
+async def test_chat_completions_401_without_valid_api_key(
+    client, db, api_key_required, openedx_user_lookup, stream, headers
+):
+    from sqlalchemy import func, select
+
+    from app.models.session import Session
+    from app.models.student import Student
+
+    with patch(LLM_PATCH) as get_provider:
+        response = await client.post("/v1/chat/completions", headers=headers, json={
+            "model": "tutoria",
+            "messages": [{"role": "user", "content": "Hola"}],
+            "user": "1234",
+            "stream": stream,
+        })
+
+    assert response.status_code == 401
+    assert response.json() == {"error": {
+        "message": "Invalid or missing API key.",
+        "type": "invalid_request_error",
+        "param": None,
+        "code": "invalid_api_key",
+    }}
+    # Rejected before any student or session work.
+    get_provider.assert_not_called()
+    openedx_user_lookup.assert_not_awaited()
+    assert await db.scalar(select(func.count()).select_from(Student)) == 0
+    assert await db.scalar(select(func.count()).select_from(Session)) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_chat_completions_accepts_valid_api_key(
+    client, db, seeded_prompts, api_key_required, stream
+):
+    with patch(LLM_PATCH, return_value=_StreamingProvider(["Hola."])):
+        response = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {API_KEY}"},
+            json={
+                "model": "tutoria",
+                "messages": [{"role": "user", "content": "Hola"}],
+                "user": "1234",
+                "stream": stream,
+            },
+        )
+
+    assert response.status_code == 200
+    if stream:
+        assert _streamed_content(_sse_events(response.text)) == "Hola."
+    else:
+        assert response.json()["choices"][0]["message"]["content"] == "Hola."
+    (student,) = await _students(db)
+    assert student.external_user_id == 1234
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_requires_no_api_key_when_unset(client, db, seeded_prompts):
+    await _create_student(db, "Ana", "ana@test.com")
+
+    with patch(LLM_PATCH, return_value=_mock_llm_provider("Hola.")):
+        response = await client.post("/v1/chat/completions", json={
+            "model": "tutoria",
+            "messages": [{"role": "user", "content": "Hola"}],
+        })
+
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_api_key_is_not_required_on_api_chat(client, db, seeded_prompts, api_key_required):
+    student = await _create_student(db, "Ana", "ana@test.com")
+
+    with patch(LLM_PATCH, return_value=_mock_llm_provider("Hola.")):
+        response = await client.post("/api/chat", json={
+            "student_id": student.id, "message": "Hola",
+        })
+
+    assert response.status_code == 200

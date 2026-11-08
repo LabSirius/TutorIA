@@ -55,6 +55,12 @@ async def lifespan(app: FastAPI):
         type(request_router).__name__,
     )
 
+    if not settings.provider_api_key:
+        logger.warning(
+            "PROVIDER_API_KEY is empty: POST /v1/chat/completions accepts requests "
+            "without authentication. Set it outside local development."
+        )
+
     # Open edX -> PostgreSQL sync scheduler (RF-22). Disabled by default so the
     # app never depends on Open edX being reachable to start.
     scheduler = None

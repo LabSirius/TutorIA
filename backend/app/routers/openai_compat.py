@@ -11,6 +11,9 @@ The request's `user` field carries the Open edX auth_user.id; each Open edX user
 is its own student (resolve_student_for_openedx). Without it, the turn goes to
 OPENEDX_DEFAULT_STUDENT_ID (manual tests).
 
+When PROVIDER_API_KEY is set, requests must send it as "Authorization: Bearer
+<key>" (the api_key Open edX is configured with); otherwise they get a 401.
+
 Each turn runs as the student's registered generation (generation_registry):
 Open edX does not forward browser disconnects, so a new request of the same
 student cancels the previous generation instead of letting it run on in Ollama.
@@ -19,14 +22,15 @@ import asyncio
 import json
 import logging
 import re
+import secrets
 import time
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
 import anyio
-from fastapi import APIRouter, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Header, HTTPException
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
 from app.config import settings
@@ -98,6 +102,33 @@ def _last_user_message(messages: list[ChatCompletionMessage]) -> str | None:
             text = _message_text(message).strip()
             return text or None
     return None
+
+
+def _is_authorized(authorization: str | None) -> bool:
+    """Whether the Authorization header carries PROVIDER_API_KEY (always, if it is unset)."""
+    expected = settings.provider_api_key
+    if not expected:
+        return True
+    scheme, _, token = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer":
+        return False
+    return secrets.compare_digest(token.strip().encode(), expected.encode())
+
+
+def _unauthorized() -> JSONResponse:
+    # Same body shape OpenAI returns, so OpenAI clients (LiteLLM) report it as such.
+    return JSONResponse(
+        status_code=401,
+        content={
+            "error": {
+                "message": "Invalid or missing API key.",
+                "type": "invalid_request_error",
+                "param": None,
+                "code": "invalid_api_key",
+            }
+        },
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 def _openedx_user_id(user: str | None) -> int | None:
@@ -261,7 +292,13 @@ async def _stream_completion(
 
 
 @router.post("/chat/completions")
-async def chat_completions(request: ChatCompletionRequest):
+async def chat_completions(
+    request: ChatCompletionRequest, authorization: str | None = Header(default=None)
+):
+    # Checked first, for streamed and non-streamed requests alike.
+    if not _is_authorized(authorization):
+        return _unauthorized()
+
     # The framework may open the chat with only system messages. Answer with a
     # static welcome without touching the LLM, the student or any session.
     has_user_message = any(m.role == "user" for m in request.messages)

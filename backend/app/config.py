@@ -67,6 +67,10 @@ class Settings(BaseSettings):
     # integer `user` (the Open edX auth_user.id). Only for manual tests: Open
     # edX requests always carry the user, which maps to its own student.
     openedx_default_student_id: int = 1
+    # Bearer token Open edX must send to /v1/chat/completions. Empty disables
+    # the check (local dev only; a warning is logged at startup). Set it in
+    # production.
+    provider_api_key: str = ""
 
     # -- Sessions --------------------------------------------------------------
     # Transports that do not track sessions themselves (the Open edX provider
