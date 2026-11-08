@@ -12,10 +12,15 @@ from datetime import datetime, timedelta, timezone
 
 import anyio
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.config import settings
+from app.gateways.openedx_gateway.mysql_client import (
+    OpenEdxMySQLClient,
+    OpenEdxMySQLUnavailableError,
+)
 from app.models.session import Session
 from app.models.student import Student
 from app.services import (
@@ -42,6 +47,67 @@ class ChatTurnResult:
     response: str
     session_id: int
     prompt_type_used: str
+
+
+# Open edX's MySQL, read to name students the first time they arrive. The
+# connection pool is created lazily, on the first lookup.
+openedx_users = OpenEdxMySQLClient()
+
+
+async def _find_student_by_external_id(db: AsyncSession, external_user_id: int) -> Student | None:
+    return await db.scalar(select(Student).where(Student.external_user_id == external_user_id))
+
+
+async def resolve_student_for_openedx(db: AsyncSession, external_user_id: int) -> Student:
+    """Student for Open edX user `external_user_id` (auth_user.id), created on first sight.
+
+    A new student takes its name and email from Open edX's auth_user. If that
+    email already belongs to a student without an Open edX id (e.g. created by
+    the enrollment sync), that student is linked instead of duplicated. If Open
+    edX's MySQL is unavailable, the student gets a provisional name and email.
+    """
+    student = await _find_student_by_external_id(db, external_user_id)
+    if student is not None:
+        return student
+
+    user = None
+    try:
+        user = await openedx_users.get_user_by_id(external_user_id)
+        if user is None:
+            logger.warning("Open edX user %s not found in auth_user", external_user_id)
+    except OpenEdxMySQLUnavailableError as exc:
+        logger.warning(
+            "Cannot read Open edX user %s (%s); creating the student with a provisional name",
+            external_user_id,
+            exc,
+        )
+
+    name = (user or {}).get("name") or f"Estudiante {external_user_id}"
+    email = (user or {}).get("email") or f"openedx-user-{external_user_id}@tutoria.invalid"
+
+    student = await db.scalar(select(Student).where(Student.email == email))
+    if student is not None and student.external_user_id is None:
+        student.external_user_id = external_user_id
+    else:
+        if student is not None:
+            # The email belongs to another Open edX user's student; keep both apart.
+            email = f"openedx-user-{external_user_id}@tutoria.invalid"
+        student = Student(name=name, email=email, external_user_id=external_user_id)
+        db.add(student)
+
+    try:
+        await db.commit()
+    except IntegrityError:
+        # A concurrent request created this user's student first.
+        await db.rollback()
+        student = await _find_student_by_external_id(db, external_user_id)
+        if student is None:
+            raise
+        return student
+
+    await db.refresh(student)
+    logger.info("Open edX user %s is now student %s", external_user_id, student.id)
+    return student
 
 
 def _last_activity(session: Session) -> datetime:

@@ -64,8 +64,8 @@ class Settings(BaseSettings):
 
     # -- Open edX AI Extensions provider (OpenAI-compatible endpoint) --------
     # Student that /v1/chat/completions speaks for when the request carries no
-    # usable `user` id. MVP only: every Open edX learner maps to this student.
-    # TODO(fase-3b): map Open edX user ids to TutorIA student ids.
+    # integer `user` (the Open edX auth_user.id). Only for manual tests: Open
+    # edX requests always carry the user, which maps to its own student.
     openedx_default_student_id: int = 1
 
     # -- Sessions --------------------------------------------------------------

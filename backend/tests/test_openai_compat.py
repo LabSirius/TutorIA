@@ -15,6 +15,17 @@ def _default_student_is_1(monkeypatch):
     monkeypatch.setattr(settings, "openedx_default_student_id", 1)
 
 
+@pytest.fixture(autouse=True)
+def openedx_user_lookup(monkeypatch):
+    """Open edX's auth_user lookup; unavailable unless a test sets its return value."""
+    from app.gateways.openedx_gateway.mysql_client import OpenEdxMySQLUnavailableError
+    from app.services import chat_service
+
+    lookup = AsyncMock(side_effect=OpenEdxMySQLUnavailableError("not configured"))
+    monkeypatch.setattr(chat_service.openedx_users, "get_user_by_id", lookup)
+    return lookup
+
+
 def _mock_llm_provider(reply: str):
     """A stand-in LLM provider that returns (generate) or streams (stream) a fixed reply."""
     provider = MagicMock()
@@ -48,10 +59,10 @@ class _StreamingProvider:
             self.closed = True
 
 
-async def _create_student(db, name: str, email: str):
+async def _create_student(db, name: str, email: str, external_user_id: int | None = None):
     from app.models.student import Student
 
-    student = Student(name=name, email=email)
+    student = Student(name=name, email=email, external_user_id=external_user_id)
     db.add(student)
     await db.commit()
     await db.refresh(student)
@@ -128,21 +139,124 @@ async def test_chat_completions_reuses_latest_session_and_uses_last_user_message
     assert len(history) == 4
 
 
-@pytest.mark.asyncio
-async def test_chat_completions_uses_integer_user_field(client, db, seeded_prompts):
-    await _create_student(db, "Default", "default@test.com")
-    other = await _create_student(db, "Lucia", "lucia@test.com")
+async def _students(db):
+    from sqlalchemy import select
 
-    with patch(LLM_PATCH, return_value=_mock_llm_provider("Hola Lucia.")):
+    from app.models.student import Student
+
+    result = await db.execute(
+        select(Student).order_by(Student.id).execution_options(populate_existing=True)
+    )
+    return result.scalars().all()
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_new_openedx_user_creates_student(
+    client, db, seeded_prompts, openedx_user_lookup
+):
+    default = await _create_student(db, "Default", "default@test.com")
+
+    with patch(LLM_PATCH, return_value=_mock_llm_provider("Hola.")):
         response = await client.post("/v1/chat/completions", json={
             "model": "tutoria",
             "messages": [{"role": "user", "content": "Hola"}],
-            "user": str(other.id),
+            "user": "1234",
         })
 
     assert response.status_code == 200
-    assert len(await _sessions_of(db, other.id)) == 1
-    assert len(await _sessions_of(db, 1)) == 0
+    students = await _students(db)
+    assert len(students) == 2
+    new = students[1]
+    assert new.external_user_id == 1234
+    # Open edX's MySQL is unavailable here: provisional name and email.
+    assert new.name == "Estudiante 1234"
+    assert new.email == "openedx-user-1234@tutoria.invalid"
+    openedx_user_lookup.assert_awaited_once_with(1234)
+    assert len(await _sessions_of(db, new.id)) == 1
+    assert len(await _sessions_of(db, default.id)) == 0
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_reuses_student_of_known_openedx_user(
+    client, db, seeded_prompts, openedx_user_lookup
+):
+    with patch(LLM_PATCH, return_value=_mock_llm_provider("Respuesta.")):
+        for text in ("Hola", "Qué es una variable?"):
+            response = await client.post("/v1/chat/completions", json={
+                "model": "tutoria",
+                "messages": [{"role": "user", "content": text}],
+                "user": "1234",
+            })
+            assert response.status_code == 200
+
+    (student,) = await _students(db)
+    assert student.external_user_id == 1234
+    (session,) = await _sessions_of(db, student.id)
+    assert len(session.message_history) == 4
+    # Looked up only when the student was created.
+    openedx_user_lookup.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_names_new_student_from_openedx(
+    client, db, seeded_prompts, openedx_user_lookup
+):
+    openedx_user_lookup.side_effect = None
+    openedx_user_lookup.return_value = {"name": "Lucía Pérez", "email": "lucia@utp.edu.co"}
+
+    with patch(LLM_PATCH, return_value=_mock_llm_provider("Hola Lucía.")):
+        response = await client.post("/v1/chat/completions", json={
+            "model": "tutoria",
+            "messages": [{"role": "user", "content": "Hola"}],
+            "user": "77",
+        })
+
+    assert response.status_code == 200
+    (student,) = await _students(db)
+    assert (student.name, student.email, student.external_user_id) == (
+        "Lucía Pérez", "lucia@utp.edu.co", 77,
+    )
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_links_existing_student_with_same_email(
+    client, db, seeded_prompts, openedx_user_lookup
+):
+    # E.g. created earlier by the enrollment sync, which matches on email.
+    synced = await _create_student(db, "lucia", "lucia@utp.edu.co")
+    openedx_user_lookup.side_effect = None
+    openedx_user_lookup.return_value = {"name": "Lucía Pérez", "email": "lucia@utp.edu.co"}
+
+    with patch(LLM_PATCH, return_value=_mock_llm_provider("Hola.")):
+        response = await client.post("/v1/chat/completions", json={
+            "model": "tutoria",
+            "messages": [{"role": "user", "content": "Hola"}],
+            "user": "77",
+        })
+
+    assert response.status_code == 200
+    (student,) = await _students(db)
+    assert student.id == synced.id
+    assert student.external_user_id == 77
+    assert len(await _sessions_of(db, synced.id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_without_user_uses_default_student(
+    client, db, seeded_prompts, openedx_user_lookup
+):
+    default = await _create_student(db, "Default", "default@test.com")
+
+    with patch(LLM_PATCH, return_value=_mock_llm_provider("Hola.")):
+        response = await client.post("/v1/chat/completions", json={
+            "model": "tutoria",
+            "messages": [{"role": "user", "content": "Hola"}],
+        })
+
+    assert response.status_code == 200
+    assert [s.id for s in await _students(db)] == [default.id]
+    assert len(await _sessions_of(db, default.id)) == 1
+    openedx_user_lookup.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -213,11 +327,11 @@ async def test_chat_completions_400_for_empty_user_message(client):
 
 
 @pytest.mark.asyncio
-async def test_chat_completions_404_for_missing_student(client):
+async def test_chat_completions_404_for_missing_default_student(client):
+    # No `user` and no default student in the database.
     response = await client.post("/v1/chat/completions", json={
         "model": "tutoria",
         "messages": [{"role": "user", "content": "Hola"}],
-        "user": "999",
     })
     assert response.status_code == 404
 
@@ -359,11 +473,11 @@ async def test_chat_completions_stream_reports_errors_in_stream(client):
     response = await client.post("/v1/chat/completions", json={
         "model": "tutoria",
         "messages": [{"role": "user", "content": "Hola"}],
-        "user": "999",
         "stream": True,
     })
 
-    # The stream has already started, so the error arrives as content, not as a 404.
+    # No default student. The stream has already started, so the error
+    # arrives as content, not as a 404.
     assert response.status_code == 200
     events = _sse_events(response.text)
     assert events[0]["choices"][0]["delta"] == {"role": "assistant"}
@@ -735,8 +849,8 @@ async def test_new_request_cancels_previous_non_streamed_generation(
 async def test_requests_of_different_students_do_not_cancel_each_other(
     client, db, seeded_prompts
 ):
-    ana = await _create_student(db, "Ana", "ana@test.com")
-    luis = await _create_student(db, "Luis", "luis@test.com")
+    ana = await _create_student(db, "Ana", "ana@test.com", external_user_id=10)
+    luis = await _create_student(db, "Luis", "luis@test.com", external_user_id=11)
     tokens = [f" palabra{i}" for i in range(8)]
     providers = []
 
@@ -751,7 +865,7 @@ async def test_requests_of_different_students_do_not_cancel_each_other(
             client.post("/v1/chat/completions", json={
                 "model": "tutoria",
                 "messages": [{"role": "user", "content": "Hola"}],
-                "user": str(student.id),
+                "user": str(student.external_user_id),
                 "stream": True,
             })
             for student in (ana, luis)

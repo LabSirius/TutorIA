@@ -18,6 +18,10 @@ class Student(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     email: Mapped[str] = mapped_column(String(320), unique=True, nullable=False)
+    # Open edX auth_user.id; set when the student first arrives via Open edX.
+    external_user_id: Mapped[int | None] = mapped_column(
+        Integer, unique=True, index=True, default=None
+    )
     registered_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

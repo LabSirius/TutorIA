@@ -101,6 +101,23 @@ class OpenEdxMySQLClient:
                 f"Failed running query on Open edX MySQL: {exc}"
             ) from exc
 
+    async def get_user_by_id(self, user_id: int) -> dict | None:
+        """Display name and email of auth_user `user_id`, or None if it does not exist.
+
+        The name is "first last" when set, else the username.
+        """
+        rows = await self.fetch_all(
+            "SELECT username, first_name, last_name, email FROM auth_user WHERE id = %s",
+            (user_id,),
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        full_name = " ".join(
+            part.strip() for part in (row.get("first_name"), row.get("last_name")) if part and part.strip()
+        )
+        return {"name": full_name or row.get("username"), "email": row.get("email")}
+
     def close(self) -> None:
         if self._pool is not None:
             self._pool.close()

@@ -7,6 +7,10 @@ yields LLM tokens as they are generated. TutorIA keeps its own session history,
 so only the last user message of the request is used; the history the framework
 sends is ignored. The session continues while active (resolve_active_session).
 
+The request's `user` field carries the Open edX auth_user.id; each Open edX user
+is its own student (resolve_student_for_openedx). Without it, the turn goes to
+OPENEDX_DEFAULT_STUDENT_ID (manual tests).
+
 Each turn runs as the student's registered generation (generation_registry):
 Open edX does not forward browser disconnects, so a new request of the same
 student cancels the previous generation instead of letting it run on in Ollama.
@@ -31,6 +35,7 @@ from app.services.chat_service import (
     SessionNotFound,
     StudentNotFound,
     resolve_active_session,
+    resolve_student_for_openedx,
     stream_chat_turn,
 )
 from app.services.generation_registry import generations
@@ -95,14 +100,24 @@ def _last_user_message(messages: list[ChatCompletionMessage]) -> str | None:
     return None
 
 
-def _resolve_student_id(user: str | None) -> int:
-    # TODO(fase-3b): map Open edX user ids to TutorIA student ids.
+def _openedx_user_id(user: str | None) -> int | None:
+    """The Open edX auth_user.id carried in the request's `user` field, if any."""
     if user is not None:
         try:
             return int(user.strip())
         except ValueError:
             pass
-    return settings.openedx_default_student_id
+    return None
+
+
+async def _resolve_student_id(user: str | None) -> int:
+    """Student the request speaks for: its Open edX user's, else the default (manual tests)."""
+    external_user_id = _openedx_user_id(user)
+    if external_user_id is None:
+        return settings.openedx_default_student_id
+    async with database.async_session() as db:
+        student = await resolve_student_for_openedx(db, external_user_id)
+        return student.id
 
 
 def _completion(model: str, content: str) -> dict[str, Any]:
@@ -168,7 +183,7 @@ async def _run_generation(queue: asyncio.Queue, student_id: int, message: str) -
 
 
 async def _start_generation(request: ChatCompletionRequest, message: str) -> tuple[asyncio.Task, asyncio.Queue]:
-    student_id = _resolve_student_id(request.user)
+    student_id = await _resolve_student_id(request.user)
     queue: asyncio.Queue = asyncio.Queue()
     task = await generations.start(
         student_id, lambda: _run_generation(queue, student_id, message)
