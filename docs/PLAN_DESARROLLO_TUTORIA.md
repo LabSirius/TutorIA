@@ -3,10 +3,11 @@
 > Guía paso a paso para construir TutorIA.
 > Cada fase pendiente incluye el **prompt exacto** que debes darle a Claude Code en VS Code.
 >
-> **Actualizado el 27 de octubre de 2026**, tras completar la integración de punta a punta
-> con Open edX Verawood (Fases 3.III y 3.IV, Opción B: TutorIA como *provider*).
-> Las fases completadas describen el sistema **tal como existe hoy**; las pendientes
-> conservan el formato de prompt.
+> **Actualizado el 28 de diciembre de 2026.** Integración de punta a punta con Open edX
+> Verawood lograda (3.III/3.IV). De la Fase 3b ya están hechos el streaming real, la ventana
+> de contexto, la gestión de sesiones, la **identidad real del estudiante** (vía el plugin
+> propio `openedx-tutoria-plugin`) y la **autenticación** del provider; queda reconstruir la
+> imagen `openedx` para que el plugin quede instalado de forma permanente.
 > Referencias: [Requerimientos V2](TutorIA_Requerimientos_V2.md) · [Marco Pedagógico V2](MArco_V2_texto.md)
 
 ---
@@ -18,7 +19,7 @@
 | **FASE 0** — Contexto | ✅ Completada |
 | **FASE 1** — Backend (API + BD + LLM) | ✅ Completada |
 | **FASE 2** — Refactor a Requerimientos V2 | ✅ Completada (8 commits) |
-| **FASE 3** — Integración con Open edX (Verawood, TutorIA como *provider*) | 🟡 3.I–3.IV ✅ — **integración demostrada de punta a punta** (27-10-2026). Falta la **3b** (identidad real del estudiante, sesiones, streaming real, ventana de contexto) |
+| **FASE 3** — Integración con Open edX (Verawood, TutorIA como *provider*) | 🟡 3.I–3.IV ✅. Fase 3b: streaming real ✅, ventana de contexto ✅, sesiones ✅, identidad real ✅, autenticación del provider ✅; **falta reconstruir la imagen `openedx` con el plugin 0.1.1** |
 | **FASE 4** — Prompts pedagógicos | 🟡 Infraestructura lista; **falta la redacción pedagógica** |
 | **FASE 5** — RAG: contenido pedagógico | 🟡 Pipeline listo; **falta el contenido + CLI de ingesta** |
 | **FASE 6** — Panel docente + Analytics | 🟡 Endpoints listos; **falta la UI** |
@@ -27,18 +28,13 @@
 
 **Regla de oro:** cada fase produce algo funcional y testeado antes de pasar a la siguiente.
 
-**Camino crítico hoy:** la **tubería** ya funciona: un estudiante escribe en el chat de un
-curso de Open edX y TutorIA responde con el modelo local, sin que ningún dato salga de la
-infraestructura del proyecto. Lo que falta es **lo que viaja por ella**. La primera prueba
-de punta a punta devolvió una respuesta larga, enciclopédica y con errores de contenido:
-no hace diagnóstico ni es socrática (los prompts siguen siendo *placeholders*, FASE 4) y no
-usa material del curso (el RAG no tiene contenido, FASE 5). Prioridades:
-
-1. **Fase 3b** (técnica, corta): streaming real token por token, ventana de contexto de
-   Ollama, identidad real del estudiante y definición de sesión.
-2. **FASES 4 y 5** (pedagógicas, en paralelo con la Dra. Grajales): prompts reales y
-   contenido curricular. Sin ellas, TutorIA es un tutor *arquitectónicamente*, pero no
-   *pedagógicamente*.
+**Camino crítico hoy:** la **tubería** ya funciona de punta a punta: un estudiante escribe en
+el chat de un curso de Open edX y TutorIA responde con el modelo local, en streaming real,
+sin que ningún dato salga de la infraestructura del proyecto. Cada estudiante ya es **él
+mismo** en TutorIA (identidad) y TutorIA solo atiende peticiones con la clave del provider
+(autenticación). Para cerrar la Fase 3 falta dejar el plugin instalado de forma permanente
+(reconstruir la imagen `openedx`). Luego, lo que más mejora la experiencia es
+**lo que viaja por la tubería**: prompts reales (FASE 4) y contenido curricular (FASE 5).
 
 ---
 
@@ -98,7 +94,8 @@ backend/
 │   │   ├── analytics.py        # Panel docente + trazabilidad
 │   │   └── admin.py            # Disparador manual de sync Open edX
 │   ├── services/
-│   │   ├── chat_service.py     # process_chat_turn() — un turno (REST + MCP + provider)
+│   │   ├── chat_service.py     # prepare/finalize + process/stream_chat_turn (REST + MCP + provider)
+│   │   ├── generation_registry.py # una generación por estudiante (cancela la anterior)
 │   │   ├── llm_service.py      # OllamaProvider.generate()/stream() + get_provider()
 │   │   ├── router_service.py   # RequestRouter (placeholder RF-23)
 │   │   ├── rag_service.py      # Pipeline RAG con pgvector
@@ -114,13 +111,14 @@ backend/
 │   └── db/                     # database.py · seed.py · seeds/ · migrations/ (Alembic)
 ├── scripts/mcp_smoke_test.py   # cliente MCP de prueba (va dentro de la imagen)
 ├── requirements.txt  Dockerfile  pytest.ini  .env.example
-└── tests/                      # 72 en verde; tests/test_openedx_gateway.py (11) falla al importar → se corre con --ignore
+└── tests/                      # 116 en verde; tests/test_openedx_gateway.py (11) falla al importar → se corre con --ignore
 ```
 
 **Decisiones técnicas vigentes:**
 
 - `llm_service.py` usa la librería `openai` contra `LLM_BASE_URL`, API key `ollama`,
-  modelo `llama3.2`. Ollama se mantiene cargado entre turnos (`OLLAMA_KEEP_ALIVE=30m`).
+  modelo `llama3.2`. Ollama se mantiene cargado entre turnos (`OLLAMA_KEEP_ALIVE=30m`) y usa
+  una ventana de contexto de **8192 tokens** (`OLLAMA_CONTEXT_LENGTH`).
 - `ollama-init` descarga **los dos modelos**: `nomic-embed-text` y `llama3.2`.
 - **PostgreSQL en todos los entornos** vía `asyncpg`. **pgvector** es el vector store.
 - Los prompts viven en la **base de datos**, no en archivos `.txt`.
@@ -246,16 +244,15 @@ conserva** como interfaz estándar secundaria (otros clientes MCP, artículo).
   adaptabilidad Nivel 2.
 - **Sin mensaje de usuario** (el framework a veces abre el chat solo con mensajes de
   sistema): responde `200` con un saludo en español, sin llamar al LLM ni tocar la BD.
-- **Streaming SSE** (`stream: true`): fragmento de rol inmediato, latido `: keepalive` cada
-  15 s mientras se genera, contenido en fragmentos, cierre `stop` y `[DONE]`. Errores dentro
-  del stream se envían como mensaje en español. Hoy es **pseudo-streaming**: la respuesta se
-  genera completa y luego se trocea (el streaming real es la Fase 3b).
-- **Identidad (MVP):** estudiante fijo `OPENEDX_DEFAULT_STUDENT_ID` (hoy **2**, "Estudiante
-  Prueba Open edX", en `backend/.env`) y reutilización de su sesión más reciente.
+- **Streaming SSE** (`stream: true`): token por token real (ver Fase 3b).
+- **Identidad:** el id de Open edX se resuelve en este orden: cabecera `X-TutorIA-User-Id`,
+  campo `user` del cuerpo y, si no hay ninguno, el estudiante por defecto (ver Fase 3b).
+  `OPENEDX_DEFAULT_STUDENT_ID` (hoy **2**, "Estudiante Prueba Open edX", en `backend/.env`)
+  es ahora **solo un respaldo** para peticiones sin id (p. ej. pruebas manuales).
 
 **En Open edX (Tutor):**
 
-1. Plugin instalado **en el entorno pipx de Tutor**:
+1. Plugin `openedx-ai-extensions` instalado **en el entorno pipx de Tutor**:
    ```bash
    pipx inject tutor git+https://github.com/openedx/openedx-ai-extensions.git
    tutor plugins enable openedx-ai-extensions
@@ -280,7 +277,9 @@ conserva** como interfaz estándar secundaria (otros clientes MCP, artículo).
        MODEL: "hosted_vllm/tutoria"
    ```
    El prefijo `hosted_vllm` hace que LiteLLM llame a un endpoint compatible con OpenAI y deja
-   el provider ≠ `openai` (vía Completion, sin hilo *server-side*).
+   el provider ≠ `openai` (vía Completion, sin hilo *server-side*). La clave de autenticación
+   (`API_KEY`) va aquí y debe coincidir con `PROVIDER_API_KEY` en `backend/.env` (Fase 3b).
+   El valor real nunca se escribe en este documento ni en el repositorio.
 3. **Profile** (Django admin → *Open edX AI Extensions* → AI workflow profiles):
    slug `tutoria-chat`, base `examples/openai/chat.json`, content patch:
    ```json
@@ -293,70 +292,113 @@ conserva** como interfaz estándar secundaria (otros clientes MCP, artículo).
    ```
    > **`"stream": true` es obligatorio.** Con `false`, el framework usa la *Responses API* de
    > LiteLLM, que falla dentro de Open edX (`No module named 'mcp'`) antes de llegar a TutorIA.
-   > Con `true` y un provider no-OpenAI, el framework usa la vía Completion.
+   > Desde la Fase 3b, el `orchestrator_class` de este profile apunta al plugin propio.
 4. **Scope:** profile `tutoria-chat`, service variant `lms`, course
    `course-v1:UTP+V001+2026_07_V1`, UI slot **`ai-assist-button`** (junto al título de cada
    unidad), sin location regex, habilitado.
 5. **Solo entorno local — mini-plugin `uwsgi_timeout`:** uWSGI corta a los **60 s** sin datos
-   hacia el navegador (Caddy registra `502 EOF` a los 60.06 s). Con la respuesta generada en
-   CPU (~3 min) era necesario subirlo:
-   ```bash
-   cat > "$(tutor plugins printroot)/uwsgi_timeout.yml" <<'EOF'
-   name: uwsgi_timeout
-   version: 0.1.0
-   patches:
-     uwsgi-config: |
-       http-timeout = 600
-   EOF
-   tutor plugins enable uwsgi_timeout && tutor config save && tutor local restart lms
-   ```
-   Con streaming real y GPU en Azure no debería hacer falta.
+   hacia el navegador. Con streaming real (Fase 3b) ya fluyen datos cada segundo, así que este
+   ajuste probablemente deja de ser necesario; verificar antes de quitarlo.
 
 ### Sub-fase 3.IV — Prueba de punta a punta ✅ (27-10-2026)
 
 **Flujo demostrado:** estudiante en el curso → botón "Abrir TutorIA" → framework → TutorIA
-(`/v1/chat/completions`, SSE) → Ollama local → respuesta completa en el chat del curso.
-Ningún dato sale de la infraestructura del proyecto.
+(`/v1/chat/completions`, SSE) → Ollama local → respuesta en el chat del curso. Ningún dato
+sale de la infraestructura del proyecto.
 
-**Observaciones de la prueba:**
+**Observaciones:**
 
-- **Latencia:** ~3-5 min por turno en el portátil con Open edX encendido (generación a
-  ~3.7 tokens/s; respuestas de cientos de tokens).
-- **Calidad:** la respuesta fue enciclopédica, larga y con errores de contenido (p. ej. "IA
-  débil/fuerte" presentadas como etapas históricas). Esperable: prompts *placeholder*,
-  RAG sin contenido y un modelo de 3B. Es tarea de las FASES 4 y 5.
-- **Cola en Ollama:** en CPU atiende una petición a la vez; los intentos cortados siguen
-  generando y retrasan a los siguientes. En pruebas: **un mensaje y esperar la respuesta**.
-- **Residuos:** los intentos cortados por el límite de 60 s quedaron guardados **truncados**
-  en el historial del chat de Open edX (TutorIA sí guardó la respuesta completa).
-- **Pendiente de verificar** de punta a punta: gamificación y trazabilidad registradas en la
-  BD de TutorIA para el estudiante 2, y documentar el flujo en `openedx/README.md`.
+- **Calidad:** la respuesta fue enciclopédica, larga y con errores de contenido. Esperable:
+  prompts *placeholder*, RAG sin contenido y un modelo de 3B. Es tarea de las FASES 4 y 5.
+- **Latencia:** depende del número de tokens generados; se aborda con streaming real (hecho),
+  prompts de turnos cortos (FASE 4) y GPU en Azure (FASE 8).
 
-### Sub-fase 3b — Pendientes de integración ⬜
+### Sub-fase 3b — Pendientes de integración
 
-Orden sugerido:
+**Hechos ✅:**
 
-1. **Subir el trabajo** de `feature/openedx-integration` (commits del endpoint, bienvenida,
-   streaming, keepalive, keep-alive de Ollama, FastAPI, tests).
-2. **Streaming real token por token** usando `OllamaProvider.stream()` (ya existe): las
-   primeras palabras llegan en segundos, el estudiante ve avanzar la respuesta y la conexión
-   nunca queda en silencio. Debe conservar la persistencia del turno completo y la
-   trazabilidad (`prompt_key`).
-3. **Ventana de contexto de Ollama:** hoy **4096 tokens** (Ollama la elige sola en CPU); al
-   superarla **descarta en silencio** lo más antiguo, lo que incumple el requisito de
-   mantener el contexto de toda la sesión. Configurar `OLLAMA_CONTEXT_LENGTH` (local: 8192,
-   ~0.9 GB extra; Azure: mayor, según memoria/GPU). **No se recorta el historial** que se
-   envía al modelo: el requisito pedagógico es contexto de sesión completo.
-4. **Identidad real del estudiante:** mapear el `user_id` de Open edX al `Student` de
-   TutorIA (migración Alembic `external_user_id` + backfill). Requiere saber qué identidad
-   envía el framework al provider (investigar antes de programar).
-5. **Definición de sesión:** cuándo empieza una sesión nueva (p. ej. tras N minutos de
-   inactividad). Evita las "sesiones infinitas" del MVP.
-6. **Autenticación** Open edX ↔ TutorIA (JWT o equivalente) antes de datos reales.
+1. **Subido** todo el trabajo a `feature/openedx-integration` (sin atribución a Claude).
+2. **Streaming real token por token** (`stream_chat_turn` + `OllamaProvider.stream`): la
+   primera palabra llega en segundos; se guarda el turno completo con su `prompt_key`; si el
+   cliente se desconecta, se guarda el parcial con `"interrupted": true` y sin gamificación, y
+   se cierra la conexión con Ollama. **Primera palabra: de ~100-150 s a ~10 s.**
+3. **Ventana de contexto** `OLLAMA_CONTEXT_LENGTH=8192`: se acabó el recorte silencioso; el
+   modelo lee la sesión completa. El historial **no** se recorta (requisito pedagógico).
+4. **Sesión por inactividad** (`SESSION_INACTIVITY_MINUTES=60`): tras una hora sin actividad,
+   la sesión se cierra (`completed`, `ended_at` = última actividad) y la siguiente interacción
+   abre una nueva. Mantiene el contexto completo *dentro* de cada sesión de estudio.
+5. **Una generación por estudiante** (`generation_registry.py`): si llega un mensaje nuevo
+   mientras la respuesta anterior sigue generándose, se cancela la anterior (guardada como
+   interrumpida) antes de empezar la nueva. Evita generaciones "huérfanas" en Ollama. *Límite:
+   funciona con un solo worker de uvicorn; en Azure (varios workers) necesitará un bloqueo
+   compartido (PostgreSQL/Redis).*
+6. **Identidad real del estudiante** (plugin propio `openedx-tutoria-plugin` 0.1.1): cada
+   usuario de Open edX es su propio `Student` en TutorIA, resuelto o creado por su
+   `external_user_id` (ver *Diseño*).
+7. **Autenticación del provider:** con `PROVIDER_API_KEY` definido, `/v1/chat/completions`
+   exige `Authorization: Bearer <clave>` y responde 401 sin ella (cubierto por los tests).
+
+**Falta ⬜:**
+
+- **Reconstruir la imagen `openedx`** para que el plugin 0.1.1 quede instalado de forma
+  permanente. Hoy solo está instalado en el contenedor LMS en ejecución, así que se pierde
+  al recrear el contenedor.
+- Documentar el flujo en `openedx/README.md`.
+
+**Hallazgo de la investigación del código del framework (v2.6.0):** el framework **no envía
+ninguna identidad del usuario** al provider. A la llamada al modelo solo le pasa la
+conversación y la configuración fija del provider (más el curso/unidad como contexto). Por
+eso, sin el plugin, todos los estudiantes eran el mismo (el estudiante 2).
+
+**Opciones evaluadas** (análisis completo del 27-10): fork del framework (❌ mantenimiento
+permanente), solo config del Profile (❌ valores fijos por perfil, no por estudiante), deducir
+el estudiante en TutorIA (❌ la petición no trae datos del usuario), identificar por IP (❌
+todas salen del mismo contenedor), monkeypatch (❌ frágil), UI propia / XBlock (❌ es volver al
+escenario descartado). **Elegida: plugin propio de Open edX**, que es el mecanismo **oficial**
+de extensión del framework (el ejemplo oficial es `openedx-ai-badges`).
+
+**Diseño:**
+
+- **Repo nuevo en `LabSirius`: `openedx-tutoria-plugin`** (paquete Python simple; no es una
+  app de Django ni un plugin de Tutor). Un orquestador `TutorIAChatOrchestrator` que hereda de
+  `ThreadedLLMResponse` del framework y crea el procesador de LLM con `extra_headers`, de modo
+  que el id de Open edX viaje en la cabecera HTTP **`X-TutorIA-User-Id`** (versión 0.1.1).
+  - *Por qué no el campo `user`:* el primer diseño lo enviaba en el campo estándar `user` de
+    OpenAI, pero LiteLLM **descarta `user`** con el provider `hosted_vllm`, así que nunca
+    llegaba a TutorIA.
+  - El framework queda **intacto** y se actualiza normal. El plugin se instala con
+    `OPENEDX_EXTRA_PIP_REQUIREMENTS` (no con `pipx inject`) + rebuild de la imagen `openedx`, y
+    en el Profile `tutoria-chat` solo cambia `"orchestrator_class"` para apuntar al plugin.
+  - *Riesgo acotado:* el framework crea el procesador dentro de su `run()` sin punto de
+    enganche, así que el orquestador reescribe ese método (~40 líneas) cambiando una línea.
+    Mitigación: fijar la versión del framework (2.6.0) y un test que avise si ese método cambia
+    al actualizar.
+- **En TutorIA:** (a) el endpoint toma el id de Open edX en este orden: cabecera
+  `X-TutorIA-User-Id`, campo `user` del cuerpo y, si no hay ninguno, el estudiante por defecto
+  (`OPENEDX_DEFAULT_STUDENT_ID`, solo como respaldo). Con el id, resuelve/crea el `Student` por
+  su identificador de Open edX (columna `external_user_id` + migración Alembic; el nombre se
+  toma de la pasarela MySQL la primera vez). (b) **Autenticación:** el provider envía un
+  `API_KEY` (configurado en el `config.yml` de Tutor) y TutorIA lo exige en
+  `/v1/chat/completions` (401 sin él). Así nadie puede hacerse pasar por Open edX para escribir
+  como otro estudiante.
+- **Identificador elegido:** el **ID numérico** de `auth_user` de Open edX (el que ya usa la
+  sincronización de matrículas). Sin nombre ni correo, viaja solo por la red privada y
+  protegido por la clave. Se documenta en el protocolo ético.
+
+**Verificación de punta a punta (3.IV bis) ✅ (28-12-2026):** dos usuarios reales de Open edX
+(ids **11** y **12**) se resolvieron en dos `Student` distintos de TutorIA (**3** y **4**),
+cada uno con su propia sesión.
+
+### Contribución al proyecto `openedx-ai-extensions` — 💡 DESEABLE (no bloquea)
+
+Proponer al framework un **punto de enganche** para crear el procesador de LLM en un método
+aparte (unas 3 líneas, **sin enviar ningún dato de usuario** — neutral en privacidad), para
+que extenderlo no obligue a copiar `run()`. Si lo aceptan, el plugin propio se reduce a un par
+de líneas y deja de ser frágil. Es el tipo de aporte comunitario que valora el Dr. José. Se
+hace **después** de que el plugin funcione, sin esperar respuesta. Prioridad baja.
 
 ### Mejoras derivadas del framework
 
-- **Streaming chat:** pseudo-streaming ✅; streaming real → Fase 3b, punto 2.
 - **Educator assistant** (deseable, a validar con la Dra. Grajales): asistente para el
   docente que interprete las analíticas. Alcance nuevo, no confirmado.
 
@@ -364,8 +406,9 @@ Orden sugerido:
 
 - ✅ **Versión de Open edX:** Verawood (Tutor 22).
 - ✅ **Plugin vs XBlock:** ninguno contiene la lógica. TutorIA autónomo, consumido por
-  `openedx-ai-extensions` como **provider compatible con OpenAI** (Opción B).
-- 🔴 **Autenticación Open edX ↔ TutorIA:** pendiente (Fase 3b, punto 6).
+  `openedx-ai-extensions` como **provider compatible con OpenAI** (Opción B). El plugin propio
+  de la Fase 3b solo inyecta la identidad; no contiene pedagogía.
+- ✅ **Autenticación Open edX ↔ TutorIA:** resuelta en la Fase 3b con la clave del provider.
 
 ---
 
@@ -440,7 +483,8 @@ contexto recuperado como "Material de referencia" **cuando la sesión tiene mód
    de IA agéntica), contextualizado para Risaralda.
 2. **El CLI de ingesta**, que nunca se construyó.
 3. **Asignar módulo a la sesión** del estudiante que llega desde Open edX (hoy no se asigna,
-   así que el RAG no se activa en el flujo de Open edX).
+   así que el RAG no se activa en el flujo de Open edX). El plugin de la Fase 3b ya envía el
+   curso/unidad; evaluar mapear eso al `module_id` de TutorIA.
 
 ### Prompt para Claude Code
 
@@ -575,7 +619,7 @@ Do not add any Co-Authored-By trailer or any Claude/AI attribution to commit mes
 
 El despliegue incluye el backend de TutorIA (API REST, endpoint provider `/v1` y servidor
 MCP en `/mcp/`) y la instancia de Open edX Verawood con `openedx-ai-extensions` configurado
-(provider `tutoria`, profile y scope), según la Fase 3.III.
+(provider `tutoria`, profile y scope) y el **plugin `openedx-tutoria-plugin`** instalado.
 
 ### Prompt para Claude Code
 
@@ -588,6 +632,7 @@ Prepara el proyecto para deploy:
    - Health checks y restart policies
    - GPU passthrough para ollama (deploy.resources.reservations.devices)
    - OLLAMA_CONTEXT_LENGTH acorde a la memoria disponible
+   - La generación-por-estudiante con bloqueo compartido si hay varios workers
 
 2. .github/workflows/ci.yml:
    - Lint (ruff)
@@ -607,12 +652,15 @@ Do not add any Co-Authored-By trailer or any Claude/AI attribution to commit mes
 
 ### Antes del piloto
 
-- **Autenticación real** Open edX ↔ TutorIA (datos personales — Ley 1581 de 2012).
+- **Autenticación real** Open edX ↔ TutorIA (clave del provider ✅ en la Fase 3b; datos
+  personales — Ley 1581).
 - Autenticación en las bases de datos; aislamiento de los datos del estudiante (Habeas Data).
-- Identidad real del estudiante y definición de sesión (Fase 3b).
+- Identidad real del estudiante y definición de sesión (Fase 3b ✅).
+- Generación-por-estudiante con bloqueo compartido si hay varios workers.
 - Medir **RNF-01** (< 5 s) sobre el hardware de Azure, con streaming real.
 - Validación pedagógica de los prompts por 2 docentes por asignatura (RNF-09).
-- Quitar el ajuste local `uwsgi_timeout` si deja de ser necesario.
+- Quitar el ajuste local `uwsgi_timeout` si deja de ser necesario (con streaming real,
+  probablemente ya lo es).
 
 ---
 
@@ -623,9 +671,12 @@ Do not add any Co-Authored-By trailer or any Claude/AI attribution to commit mes
 | Backend, BD, servicio LLM, refactor V2 | Claude Code | 1-2 ✅ |
 | Migración a Verawood + validación de esquemas | Sofía + Claude Chat | 3 ✅ |
 | Servidor MCP (`chat_service` + `mcp_server`) | Claude Code | 3 ✅ |
-| Endpoint provider `/v1/chat/completions` (SSE) | Claude Code | 3 ✅ |
+| Endpoint provider `/v1/chat/completions` (SSE, streaming real) | Claude Code | 3 ✅ |
 | Instalación/config de `openedx-ai-extensions` (provider, profile, scope) | Sofía (Tutor + Django admin) | 3 ✅ |
-| Streaming real, ventana de contexto, identidad, sesiones | Claude Code + Sofía | 3b ⬜ |
+| Ventana de contexto + sesiones + una-generación-por-estudiante | Claude Code | 3b ✅ |
+| Plugin `openedx-tutoria-plugin` 0.1.1 (identidad por `X-TutorIA-User-Id`) + auth + `Student` por `external_user_id` | Claude Code + Sofía | 3b ✅ |
+| **Rebuild de la imagen `openedx` con el plugin 0.1.1** | Sofía (Tutor) | **3b ⬜** |
+| Contribución del punto de enganche al framework | Claude Chat + Sofía | 3b 💡 deseable |
 | **Diseño de prompts pedagógicos** | **Claude Chat + Dra. Grajales** | **4 🟡** |
 | **Contenido de asignaturas** + CLI de ingesta | **Claude Chat → archivos** + Claude Code | **5 🟡** |
 | Panel docente (UI + CRUD + alertas) | Claude Code | 6 🟡 |
@@ -646,7 +697,9 @@ Do not add any Co-Authored-By trailer or any Claude/AI attribution to commit mes
   - [x] 3.II — Servidor MCP de TutorIA, probado con cliente MCP
   - [x] 3.III — Endpoint `/v1/chat/completions` (SSE) + framework configurado (provider `tutoria`, profile `tutoria-chat`, scope `ai-assist-button`)
   - [x] 3.IV — Prueba de punta a punta dentro del curso (27-10-2026)
-  - [ ] 3b — Streaming real, ventana de contexto, identidad real, sesiones, autenticación
+  - [x] 3b — Streaming real, ventana de contexto 8192, sesiones por inactividad, una generación por estudiante
+  - [x] 3b — Identidad real (plugin `openedx-tutoria-plugin` 0.1.1, cabecera `X-TutorIA-User-Id`) + autenticación del provider + `Student` por `external_user_id` (verificado el 28-12-2026)
+  - [ ] 3b — Reconstruir la imagen `openedx` para que el plugin 0.1.1 quede instalado de forma permanente
 - [ ] **FASE 4** — Los 10 prompts redactados y validados; el agente se comporta como tutor
 - [ ] **FASE 5** — Contenido ingestado; el agente cita material de los módulos
 - [ ] **FASE 6** — La docente ve estadísticas, transcripciones y edita prompts
@@ -659,21 +712,22 @@ Do not add any Co-Authored-By trailer or any Claude/AI attribution to commit mes
 
 | Tema | Detalle | Estado |
 |---|---|---|
-| **Autenticación** | `X-Teacher-Id` / `X-Admin-Token` son placeholders; el endpoint provider no autentica. **Máxima prioridad** antes de datos reales. | 🔴 Pendiente |
-| **Identidad del estudiante** | El endpoint provider usa un estudiante fijo (`OPENEDX_DEFAULT_STUDENT_ID=2`). Mapear `user_id` de Open edX → `Student` (`external_user_id` + backfill). | 🔴 Fase 3b |
-| **Sesión infinita (MVP)** | Se reutiliza siempre la sesión más reciente del estudiante. Definir cuándo empieza una sesión nueva. | 🔴 Fase 3b |
-| **Ventana de contexto** | Ollama usa 4096 tokens en CPU y descarta en silencio lo más antiguo. Configurar `OLLAMA_CONTEXT_LENGTH` (local 8192; Azure mayor). No recortar el historial. | 🔴 Fase 3b |
-| **Latencia en CPU** | Aislado y en caliente: ~38-66 s (respuestas cortas). Con Open edX encendido: 1.5-2.5 min de generación directa; ~3-5 min en el chat. ~3.7 tokens/s. → **GPU en Azure obligatoria**; streaming real para la experiencia; prompts de turnos cortos. | 🔴 Bloquea el piloto |
-| Streaming real | Hoy pseudo-streaming (genera todo y luego trocea). Usar `OllamaProvider.stream()`. | 🔴 Fase 3b |
-| `uwsgi_timeout` (local) | Mini-plugin de Tutor que sube `http-timeout` de uWSGI a 600 s. Solo para el portátil. | Ajuste local |
+| Identidad del estudiante | El framework no envía identidad → **plugin propio `openedx-tutoria-plugin` 0.1.1**, que manda el id de Open edX en la cabecera `X-TutorIA-User-Id` (LiteLLM descarta `user` con `hosted_vllm`); TutorIA resuelve el `Student` por `external_user_id`. `OPENEDX_DEFAULT_STUDENT_ID=2` queda solo como respaldo. | ✅ Fase 3b |
+| **Plugin no persistente** | El plugin 0.1.1 solo está instalado en el contenedor LMS en ejecución. Reconstruir la imagen `openedx` (vía `OPENEDX_EXTRA_PIP_REQUIREMENTS`) para que sea permanente. | 🔴 Fase 3b |
+| **Autenticación** | Endpoint provider: resuelto con el `API_KEY` del provider (`PROVIDER_API_KEY`) ✅. `X-Teacher-Id` / `X-Admin-Token` siguen siendo placeholders. **Máxima prioridad** antes de datos reales. | 🟡 Provider ✅; resto pendiente |
+| Plugin propio: acoplamiento | El orquestador copia `run()` del framework (~40 líneas). Fijar versión 2.6.0 + test que avise si cambia. Mitigable con la contribución del punto de enganche (deseable). | 🟡 Fase 3b |
+| Generación por estudiante multi-worker | `generation_registry` funciona con un solo worker de uvicorn. En Azure (varios workers) necesita bloqueo compartido (PostgreSQL/Redis). | 🔴 Fase 8 |
+| **Latencia en CPU** | La primera palabra ya llega en ~10 s con sesión corta (streaming real). Crece con la longitud de la sesión (el modelo relee el historial: ~10 tok/s en CPU). → **GPU en Azure** y prompts de turnos cortos. | 🔴 Bloquea el piloto |
+| Latencia residual del prompt-cache | Tras ~20 tokens, la caché de Ollama deja de coincidir y reprocesa la última respuesta (~82 s en sesiones largas). Posible causa: tokenización de acentos. Irrelevante con GPU. | Menor |
+| `uwsgi_timeout` (local) | Mini-plugin de Tutor que sube `http-timeout` a 600 s. Con streaming real probablemente ya no hace falta; verificar y quitar. | Ajuste local |
 | Responses API de LiteLLM | Con `"stream": false`, el framework falla en Open edX (`No module named 'mcp'`). Mantener `"stream": true` en el profile. | Restricción documentada |
-| Respuestas truncadas en Open edX | Intentos cortados quedaron guardados incompletos en el historial del chat del framework. Residuo de pruebas. | Menor |
+| Respuestas truncadas en Open edX | Intentos cortados por el límite de 60 s quedaron guardados incompletos en el historial del chat del framework. Residuo de pruebas. | Menor |
 | Calidad del contenido | La prueba 3.IV mostró errores de contenido (modelo 3B sin RAG ni prompts). Prompts, RAG, evals de exactitud y elección de modelo en Azure. | 🔴 Fases 4/5/7 |
 | Log SQL activado | El backend imprime cada consulta SQL (`echo` de SQLAlchemy); llena el log de ruido. Apagarlo o hacerlo configurable. | Menor |
 | Tests de la pasarela | `tests/test_openedx_gateway.py` falla al importar (`ENROLLMENTS_COLLECTION`) y obliga a usar `--ignore`. Reescribir sus 11 tests contra el esquema MySQL/opaque keys. | Pendiente |
 | `sync_modules` devuelve 0 | Reimplementar recorriendo `blocks[]` de `structures`. | 🔴 TODO fase-3b |
 | `create_all` en `main.py` | Alembic es la fuente de verdad. Puede eliminarse. | Pendiente |
-| Gamificación | Números PROVISIONALES en `config.py` + `badges.criteria_json` (RF-24). Verificar que se registra en el flujo de Open edX. | Pendiente |
+| Gamificación | Números PROVISIONALES en `config.py` + `badges.criteria_json` (RF-24). Verificar que se registra en el flujo de Open edX con la identidad real. | Pendiente |
 | `night_owl` | Usa hora UTC; Colombia es UTC-5. | Pendiente |
 | `{prerequisites}` sin sustituir | El prompt de diagnóstico usa `{prerequisites}`, que `student_context` no aporta. | Pendiente (FASE 4) |
 | `message_history` mutable | Persistencia corregida con `flag_modified`. Solución durable: columna JSON mutable rastreable. | Resuelto (mejora pendiente) |
