@@ -981,3 +981,86 @@ async def test_api_key_is_not_required_on_api_chat(client, db, seeded_prompts, a
         })
 
     assert response.status_code == 200
+
+
+async def _post_as(client, headers: dict | None = None, **body):
+    with patch(LLM_PATCH, return_value=_mock_llm_provider("Hola.")):
+        return await client.post("/v1/chat/completions", headers=headers or {}, json={
+            "model": "tutoria",
+            "messages": [{"role": "user", "content": "Hola"}],
+            **body,
+        })
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header_name", ["X-TutorIA-User-Id", "x-tutoria-user-id"])
+async def test_chat_completions_header_user_id_wins_over_body(
+    client, db, seeded_prompts, header_name
+):
+    response = await _post_as(client, {header_name: "555"}, user="1234")
+
+    assert response.status_code == 200
+    (student,) = await _students(db)
+    assert student.external_user_id == 555
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header_value", ["abc", "0", "-7", ""])
+async def test_chat_completions_unusable_header_falls_back_to_body(
+    client, db, seeded_prompts, header_value
+):
+    response = await _post_as(client, {"X-TutorIA-User-Id": header_value}, user="1234")
+
+    assert response.status_code == 200
+    (student,) = await _students(db)
+    assert student.external_user_id == 1234
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_accepts_numeric_body_user(client, db, seeded_prompts):
+    response = await _post_as(client, user=1234)
+
+    assert response.status_code == 200
+    (student,) = await _students(db)
+    assert student.external_user_id == 1234
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user", [0, -3, "0", "-3"])
+async def test_chat_completions_non_positive_body_user_falls_back_to_default(
+    client, db, seeded_prompts, user
+):
+    default = await _create_student(db, "Default", "default@test.com")
+
+    response = await _post_as(client, user=user)
+
+    assert response.status_code == 200
+    assert [s.id for s in await _students(db)] == [default.id]
+    assert len(await _sessions_of(db, default.id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_stream_uses_header_user_id(client, db, seeded_prompts):
+    with patch(LLM_PATCH, return_value=_StreamingProvider(["Hola."])):
+        response = await client.post(
+            "/v1/chat/completions",
+            headers={"X-TutorIA-User-Id": "555"},
+            json={
+                "model": "tutoria",
+                "messages": [{"role": "user", "content": "Hola"}],
+                "stream": True,
+            },
+        )
+
+    assert _streamed_content(_sse_events(response.text)) == "Hola."
+    (student,) = await _students(db)
+    assert student.external_user_id == 555
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user", [True, 12.0, 12.5])
+async def test_chat_completions_rejects_non_integer_numeric_body_user(client, db, user):
+    response = await _post_as(client, user=user)
+
+    assert response.status_code == 422
+    assert await _students(db) == []

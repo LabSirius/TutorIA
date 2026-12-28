@@ -7,8 +7,9 @@ yields LLM tokens as they are generated. TutorIA keeps its own session history,
 so only the last user message of the request is used; the history the framework
 sends is ignored. The session continues while active (resolve_active_session).
 
-The request's `user` field carries the Open edX auth_user.id; each Open edX user
-is its own student (resolve_student_for_openedx). Without it, the turn goes to
+The Open edX auth_user.id comes from the X-TutorIA-User-Id header, else from the
+body's `user` field (string or number); each Open edX user is its own student
+(resolve_student_for_openedx). With neither, the turn goes to
 OPENEDX_DEFAULT_STUDENT_ID (manual tests).
 
 When PROVIDER_API_KEY is set, requests must send it as "Authorization: Bearer
@@ -31,7 +32,7 @@ from typing import Any
 import anyio
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StrictInt, StrictStr
 
 from app.config import settings
 from app.db import database
@@ -83,7 +84,9 @@ class ChatCompletionRequest(BaseModel):
     stream_options: StreamOptions | None = None
     # Accepted for compatibility; TutorIA applies its own generation settings.
     temperature: float | None = None
-    user: str | None = None
+    # Open edX auth_user.id; OpenAI defines it as a string, a number is accepted too.
+    # Strict, so JSON true or 12.0 is rejected instead of coerced into an id.
+    user: StrictStr | StrictInt | None = None
 
 
 def _message_text(message: ChatCompletionMessage) -> str:
@@ -131,19 +134,35 @@ def _unauthorized() -> JSONResponse:
     )
 
 
-def _openedx_user_id(user: str | None) -> int | None:
-    """The Open edX auth_user.id carried in the request's `user` field, if any."""
-    if user is not None:
+def _positive_int(value: str | int | None) -> int | None:
+    """`value` as a positive integer (from an int or a decimal string), else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str):
         try:
-            return int(user.strip())
+            number = int(value.strip())
         except ValueError:
-            pass
-    return None
+            return None
+    else:
+        return None
+    return number if number > 0 else None
 
 
-async def _resolve_student_id(user: str | None) -> int:
+def _external_user_id(header_user_id: str | None, user: str | int | None) -> int | None:
+    """Open edX auth_user.id of the request, or None when it carries none.
+
+    The X-TutorIA-User-Id header wins over the body's `user` field.
+    """
+    if (external_user_id := _positive_int(header_user_id)) is not None:
+        return external_user_id
+    return _positive_int(user)
+
+
+async def _resolve_student_id(header_user_id: str | None, user: str | int | None) -> int:
     """Student the request speaks for: its Open edX user's, else the default (manual tests)."""
-    external_user_id = _openedx_user_id(user)
+    external_user_id = _external_user_id(header_user_id, user)
     if external_user_id is None:
         return settings.openedx_default_student_id
     async with database.async_session() as db:
@@ -213,8 +232,10 @@ async def _run_generation(queue: asyncio.Queue, student_id: int, message: str) -
         queue.put_nowait(_END)
 
 
-async def _start_generation(request: ChatCompletionRequest, message: str) -> tuple[asyncio.Task, asyncio.Queue]:
-    student_id = await _resolve_student_id(request.user)
+async def _start_generation(
+    request: ChatCompletionRequest, message: str, header_user_id: str | None = None
+) -> tuple[asyncio.Task, asyncio.Queue]:
+    student_id = await _resolve_student_id(header_user_id, request.user)
     queue: asyncio.Queue = asyncio.Queue()
     task = await generations.start(
         student_id, lambda: _run_generation(queue, student_id, message)
@@ -232,7 +253,7 @@ async def _stop_generation(task: asyncio.Task | None) -> None:
 
 
 async def _stream_completion(
-    request: ChatCompletionRequest, message: str | None
+    request: ChatCompletionRequest, message: str | None, header_user_id: str | None = None
 ) -> AsyncIterator[str]:
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
@@ -247,7 +268,7 @@ async def _stream_completion(
     else:
         task = None
         try:
-            task, queue = await _start_generation(request, message)
+            task, queue = await _start_generation(request, message, header_user_id)
             has_content = False
             while True:
                 if has_content:
@@ -293,7 +314,10 @@ async def _stream_completion(
 
 @router.post("/chat/completions")
 async def chat_completions(
-    request: ChatCompletionRequest, authorization: str | None = Header(default=None)
+    request: ChatCompletionRequest,
+    authorization: str | None = Header(default=None),
+    # Open edX auth_user.id set by the TutorIA Open edX plugin; wins over `user`.
+    header_user_id: str | None = Header(default=None, alias="X-TutorIA-User-Id"),
 ):
     # Checked first, for streamed and non-streamed requests alike.
     if not _is_authorized(authorization):
@@ -311,7 +335,7 @@ async def chat_completions(
 
     if request.stream:
         return StreamingResponse(
-            _stream_completion(request, message),
+            _stream_completion(request, message, header_user_id),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
@@ -323,7 +347,7 @@ async def chat_completions(
     # can cancel this one too; its reply is then the partial text generated so far.
     task = None
     try:
-        task, queue = await _start_generation(request, message)
+        task, queue = await _start_generation(request, message, header_user_id)
         await asyncio.wait({task})
     finally:
         await _stop_generation(task)
