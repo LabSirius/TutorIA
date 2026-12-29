@@ -423,11 +423,12 @@ hace **después** de que el plugin funcione, sin esperar respuesta. Prioridad ba
 **Puede ejecutarse en paralelo** con la Fase 3b. La Dra. Grajales redacta los 10 prompts;
 luego se cargan a la base de datos.
 
-### Qué falta
+### Estado
 
-La infraestructura está lista: los 10 prompts existen en `prompt_templates` con contenido
-`[PLACEHOLDER — pendiente de redacción por la Dra. Grajales durante la Fase 4]`. Falta **la
-redacción pedagógica real**, validada por la investigadora postdoctoral (Marco V2, §6.2).
+Los 10 prompts ya tienen los textos de la Dra. Grajales (guía *Lógica Pedagógica y Reglas de
+Adaptabilidad* v1.4 y Marco V2) y el chat los usa. Ver `docs/PROMPTS_PEDAGOGICOS.md`: origen
+de cada texto, reglas de uso y pendientes. **Falta su aprobación** antes de usarlos con
+estudiantes reales.
 
 > **Lección de la prueba 3.IV:** los prompts deben pedir **turnos cortos** (diagnóstico,
 > preguntas socráticas, un paso a la vez). Además de ser lo pedagógicamente correcto, reduce
@@ -442,7 +443,8 @@ redacción pedagógica real**, validada por la investigadora postdoctoral (Marco
 ### Cómo cargar el contenido redactado
 
 1. **Hoy:** editar `backend/app/db/seeds/prompt_templates.py` y ejecutar
-   `python -m app.db.seed prompts` (idempotente).
+   `python -m app.db.seed prompts`, y reiniciar el backend. Actualiza los prompts existentes
+   (guarda la versión anterior en el historial) y nunca pisa los editados por una persona.
 2. **Objetivo (RF-19/21):** endpoint de administración para editar prompts desde el panel,
    versionando en `prompt_template_history` (FASE 6).
 
@@ -455,8 +457,8 @@ Implementadas en `prompt_manager.select_prompt_type()`:
 | Estudiante nuevo → `diagnostic` | ✅ |
 | Expresa frustración → `risk_alert` | ✅ |
 | Responde "no sé" → `basic_explanation` | ✅ |
-| Mismo error 2+ veces → `socratic` | ✅ |
-| 3+ sesiones estancado → `cognitive_modeling` | ✅ (falta notificar al docente) |
+| Mismo error 2+ veces → `socratic` | 🟡 Regla lista; falta contar los errores |
+| 3+ sesiones estancado → `cognitive_modeling` | 🟡 Regla lista; falta medirlo y notificar al docente |
 | Nivel avanzado → `advanced_explanation` | ✅ |
 | Acierta al primer intento → reducir andamiaje | ⬜ Fuera del MVP |
 | 5+ días sin usar → notificación proactiva | ⬜ Fuera del MVP |
@@ -735,7 +737,6 @@ Do not add any Co-Authored-By trailer or any Claude/AI attribution to commit mes
 | `create_all` en `main.py` | Alembic es la fuente de verdad. Puede eliminarse. | Pendiente |
 | Gamificación | Números PROVISIONALES en `config.py` + `badges.criteria_json` (RF-24). Verificar que se registra en el flujo de Open edX con la identidad real. | Pendiente |
 | `night_owl` | Usa hora UTC; Colombia es UTC-5. | Pendiente |
-| `{prerequisites}` sin sustituir | El prompt de diagnóstico usa `{prerequisites}`, que `student_context` no aporta. | Pendiente (FASE 4) |
 | `message_history` mutable | Persistencia corregida con `flag_modified`. Solución durable: columna JSON mutable rastreable. | Resuelto (mejora pendiente) |
 | Embeddings con `num_ctx=8192` | Algo pide a `nomic-embed-text` (máx. 2048) una ventana de 8192; no es código de TutorIA. Investigar. | Menor |
 | Hosts permitidos MCP | FastMCP solo acepta `localhost`. Solo relevante si un cliente externo usa el MCP (no lo usa Open edX con la Opción B). | Si aplica |
