@@ -21,7 +21,7 @@
 | **FASE 1** — Backend (API + BD + LLM) | ✅ Completada |
 | **FASE 2** — Refactor a Requerimientos V2 | ✅ Completada (8 commits) |
 | **FASE 3** — Integración con Open edX (Verawood, TutorIA como *provider*) | ✅ Completada (3.I–3.IV y 3b: streaming real, ventana de contexto, sesiones, identidad real, autenticación del provider, imagen `openedx` con el plugin 0.1.1) |
-| **FASE 4** — Prompts pedagógicos | 🟡 Infraestructura lista; **falta la redacción pedagógica** |
+| **FASE 4** — Prompts pedagógicos | 🟡 Prompts cargados y adaptados al curso del estudiante; **falta la aprobación de la Dra. Grajales** y reconstruir la imagen `openedx` con el plugin 0.1.2 |
 | **FASE 5** — RAG: contenido pedagógico | 🟡 Pipeline listo; **falta el contenido + CLI de ingesta** |
 | **FASE 6** — Panel docente + Analytics | 🟡 Endpoints listos; **falta la UI** |
 | **FASE 7** — Evals del agente | ⬜ Pendiente |
@@ -430,6 +430,17 @@ Adaptabilidad* v1.4 y Marco V2) y el chat los usa. Ver `docs/PROMPTS_PEDAGOGICOS
 de cada texto, reglas de uso y pendientes. **Falta su aprobación** antes de usarlos con
 estudiantes reales.
 
+**TutorIA enseña el curso del estudiante, no siempre programación:**
+
+- El plugin 0.1.2 envía en **cada turno** el curso, la sección, la unidad y su contenido (el
+  framework solo enviaba el contenido, y solo en el primer turno).
+- `course_context.py` los lee y los agrega al prompt de sistema, con la regla de enseñar esa
+  materia. El contenido se recorta a `COURSE_CONTEXT_MAX_CHARS` (4000).
+- Cada curso tiene su propia sesión activa (`sessions.external_course_id`, migración
+  `b7d9f1a3c5e8`).
+- **Falta:** reconstruir la imagen `openedx` con el plugin `v0.1.2` y probarlo dentro de dos
+  cursos. Hasta entonces el curso solo llega en el primer turno del chat.
+
 > **Lección de la prueba 3.IV:** los prompts deben pedir **turnos cortos** (diagnóstico,
 > preguntas socráticas, un paso a la vez). Además de ser lo pedagógicamente correcto, reduce
 > mucho la latencia en CPU, que depende del número de tokens generados.
@@ -482,8 +493,8 @@ contexto recuperado como "Material de referencia" **cuando la sesión tiene mód
 
 > **Nota:** `modulestore.definitions` de Open edX es la fuente natural del contenido
 > curricular (identificada en `sync_service.py` como `DEFINITIONS_COLLECTION`, sin consumir).
-> El framework también envía el contenido de la unidad actual como mensaje de sistema;
-> hoy TutorIA lo ignora (usa solo el último mensaje del estudiante). Evaluar si aprovecharlo.
+> El contenido de la unidad **abierta** ya llega al prompt de sistema (Fase 4). El RAG sigue
+> haciendo falta para el resto del curso.
 
 ### Lo que falta ⬜
 
@@ -491,8 +502,9 @@ contexto recuperado como "Material de referencia" **cuando la sesión tiene mód
    de IA agéntica), contextualizado para Risaralda.
 2. **El CLI de ingesta**, que nunca se construyó.
 3. **Asignar módulo a la sesión** del estudiante que llega desde Open edX (hoy no se asigna,
-   así que el RAG no se activa en el flujo de Open edX). El plugin de la Fase 3b ya envía el
-   curso/unidad; evaluar mapear eso al `module_id` de TutorIA.
+   así que el RAG no se activa en el flujo de Open edX). La sesión ya guarda el curso
+   (`external_course_id`) y el plugin 0.1.2 envía la sección; falta mapearlos al `module_id`
+   de TutorIA.
 
 ### Prompt para Claude Code
 
@@ -709,6 +721,10 @@ Do not add any Co-Authored-By trailer or any Claude/AI attribution to commit mes
   - [x] 3b — Identidad real (plugin `openedx-tutoria-plugin` 0.1.1, cabecera `X-TutorIA-User-Id`) + autenticación del provider + `Student` por `external_user_id` (verificado el 28-12-2026)
   - [x] 3b — Imagen `openedx` reconstruida con el plugin 0.1.1 (verificado el 29-12-2026) + flujo documentado en `openedx/README.md`
 - [ ] **FASE 4** — Los 10 prompts redactados y validados; el agente se comporta como tutor
+  - [x] Prompts cargados y elegidos en cada turno
+  - [x] El tutor recibe el curso y la unidad del estudiante; una sesión por curso (código y tests)
+  - [ ] Imagen `openedx` con el plugin 0.1.2 y prueba en dos cursos
+  - [ ] Aprobación de la Dra. Grajales
 - [ ] **FASE 5** — Contenido ingestado; el agente cita material de los módulos
 - [ ] **FASE 6** — La docente ve estadísticas, transcripciones y edita prompts
 - [ ] **FASE 7** — Las evals pasan con score > 80% en cada categoría
@@ -726,6 +742,7 @@ Do not add any Co-Authored-By trailer or any Claude/AI attribution to commit mes
 | Plugin propio: acoplamiento | El orquestador copia `run()` del framework (~40 líneas). Fijar versión 2.6.0 + test que avise si cambia. Mitigable con la contribución del punto de enganche (deseable). | 🟡 Fase 3b |
 | Generación por estudiante multi-worker | `generation_registry` funciona con un solo worker de uvicorn. En Azure (varios workers) necesita bloqueo compartido (PostgreSQL/Redis). | 🔴 Fase 8 |
 | **Latencia en CPU** | La primera palabra ya llega en ~10 s con sesión corta (streaming real). Crece con la longitud de la sesión (el modelo relee el historial: ~10 tok/s en CPU). → **GPU en Azure** y prompts de turnos cortos. | 🔴 Bloquea el piloto |
+| Contexto del curso y latencia | El contenido de la unidad suma hasta 4000 caracteres al prompt de sistema. En CPU retrasa la primera palabra al empezar la sesión y al cambiar de unidad (Ollama relee toda la sesión). Bajar `COURSE_CONTEXT_MAX_CHARS` si molesta. | Con GPU deja de importar |
 | Latencia residual del prompt-cache | Tras ~20 tokens, la caché de Ollama deja de coincidir y reprocesa la última respuesta (~82 s en sesiones largas). Posible causa: tokenización de acentos. Irrelevante con GPU. | Menor |
 | `uwsgi_timeout` (local) | Mini-plugin de Tutor que sube `http-timeout` a 600 s. Con streaming real probablemente ya no hace falta; verificar y quitar. | Ajuste local |
 | Responses API de LiteLLM | Con `"stream": false`, el framework falla en Open edX (`No module named 'mcp'`). Mantener `"stream": true` en el profile. | Restricción documentada |

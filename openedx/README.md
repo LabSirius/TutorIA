@@ -9,17 +9,19 @@ Open edX solo pone la interfaz del chat. Detalle completo en
 
 1. El estudiante, dentro de una unidad del curso, pulsa **"Abrir TutorIA"**.
 2. `openedx-ai-extensions` 2.6.0 ejecuta el profile `tutoria-chat`.
-3. Su orquestador es el de `openedx-tutoria-plugin` 0.1.1, que añade el id del usuario de
-   Open edX en la cabecera `X-TutorIA-User-Id`.
+3. Su orquestador es el de `openedx-tutoria-plugin` 0.1.2, que añade el id del usuario de
+   Open edX en la cabecera `X-TutorIA-User-Id` y, en cada turno, el curso y la unidad abierta
+   en un mensaje de sistema.
 4. LiteLLM (provider `hosted_vllm`) llama a `POST /v1/chat/completions` de TutorIA con la
    clave del provider.
-5. TutorIA identifica al estudiante, elige la estrategia pedagógica y genera con Ollama.
+5. TutorIA identifica al estudiante y el curso, elige la estrategia pedagógica y genera con
+   Ollama.
 6. La respuesta vuelve al chat del curso **en streaming**, token por token.
 
 ```mermaid
 flowchart LR
     A[Estudiante en el curso] -->|Abrir TutorIA| B[openedx-ai-extensions 2.6.0]
-    B --> C[openedx-tutoria-plugin 0.1.1<br/>X-TutorIA-User-Id]
+    B --> C[openedx-tutoria-plugin 0.1.2<br/>X-TutorIA-User-Id + curso]
     C --> D[LiteLLM<br/>hosted_vllm]
     D -->|POST /v1/chat/completions<br/>Authorization: Bearer| E[Backend TutorIA]
     E --> F[Ollama]
@@ -50,6 +52,26 @@ esté activa y se cierra tras `SESSION_INACTIVITY_MINUTES` sin actividad.
 > Por qué una cabecera y no el campo `user` de OpenAI: LiteLLM descarta `user` con el
 > provider `hosted_vllm`, así que nunca llegaba a TutorIA.
 
+## Curso del estudiante
+
+TutorIA enseña la materia del curso en el que está el estudiante. Lee el curso de los mensajes
+de sistema (`backend/app/services/course_context.py`), en dos formatos:
+
+| Origen | Formato | Cuándo llega | Qué trae |
+|---|---|---|---|
+| Plugin 0.1.2 | JSON con la clave `tutoria_course` | En todos los turnos | Nombres del curso, la sección, la subsección y la unidad, y el contenido de la unidad |
+| Framework 2.6.0 sin ese plugin | Texto de un diccionario de Python | Solo en el primer turno | Id del curso, y nombre y contenido de la unidad |
+
+Cualquier otro mensaje de sistema se ignora. Con el curso, TutorIA:
+
+- Agrega al final del prompt de sistema el curso, la sección, la unidad y su contenido, con la
+  regla de enseñar la materia de ese curso. El contenido se marca como material de referencia,
+  no como instrucciones, y se recorta a `COURSE_CONTEXT_MAX_CHARS` caracteres (4000).
+- Usa la sección como módulo (`nombre_modulo`). Si la sección, la subsección o la unidad se
+  llama igual que una unidad de la guía de la Dra. Grajales, usa sus datos.
+- Mantiene **una sesión activa por curso** (`sessions.external_course_id`). Si la petición no
+  trae curso, continúa la última sesión del estudiante.
+
 ## Autenticación
 
 El `API_KEY` del provider en el `config.yml` de Tutor debe ser **igual** a
@@ -73,11 +95,11 @@ AI_EXTENSIONS:
     API_KEY: <PROVIDER_API_KEY>
     MODEL: hosted_vllm/tutoria
 OPENEDX_EXTRA_PIP_REQUIREMENTS:
-- git+https://github.com/LabSirius/openedx-tutoria-plugin.git@c7d6536
+- git+https://github.com/LabSirius/openedx-tutoria-plugin.git@v0.1.2
 ```
 
-El plugin es un paquete Python simple (no es app de Django ni plugin de Tutor), fijado a un
-commit. Para que quede dentro de la imagen:
+El plugin es un paquete Python simple (no es app de Django ni plugin de Tutor), fijado a una
+versión. Para que quede dentro de la imagen:
 
 ```bash
 tutor config save
@@ -108,7 +130,7 @@ que falla dentro de Open edX (`No module named 'mcp'`).
 
 1. El plugin está en la imagen:
    ```bash
-   tutor local exec lms pip show openedx-tutoria-plugin   # Version: 0.1.1
+   tutor local exec lms pip show openedx-tutoria-plugin   # Version: 0.1.2
    ```
 2. Entra al curso con el usuario A, pulsa "Abrir TutorIA" y envía un mensaje. Repite con el
    usuario B (en otra sesión del navegador).
@@ -126,3 +148,9 @@ que falla dentro de Open edX (`No module named 'mcp'`).
      -d '{"model":"tutoria","messages":[{"role":"user","content":"Hola"}]}'   # 401
    ```
    Con `-H "Authorization: Bearer <PROVIDER_API_KEY>"` responde 200.
+5. Con un mismo usuario, escribe en dos cursos distintos. Cada curso debe tener su propia
+   sesión:
+   ```bash
+   docker exec tutoria_postgres psql -U tutoria -d tutoria -c \
+     "select id, student_id, external_course_id, status from sessions order by id desc limit 5;"
+   ```
