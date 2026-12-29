@@ -7,6 +7,9 @@ yields LLM tokens as they are generated. TutorIA keeps its own session history,
 so only the last user message of the request is used; the history the framework
 sends is ignored. The session continues while active (resolve_active_session).
 
+The course the student is in comes from the system messages (course_context); the
+rest of them are ignored. Each course has its own session.
+
 The Open edX auth_user.id comes from the X-TutorIA-User-Id header, else from the
 body's `user` field (string or number); each Open edX user is its own student
 (resolve_student_for_openedx). With neither, the turn goes to
@@ -43,6 +46,7 @@ from app.services.chat_service import (
     resolve_student_for_openedx,
     stream_chat_turn,
 )
+from app.services.course_context import CourseContext, parse_course_context
 from app.services.generation_registry import generations
 
 logger = logging.getLogger(__name__)
@@ -213,7 +217,9 @@ def _split_for_streaming(text: str) -> list[str]:
 _END = object()
 
 
-async def _run_generation(queue: asyncio.Queue, student_id: int, message: str) -> None:
+async def _run_generation(
+    queue: asyncio.Queue, student_id: int, message: str, course: CourseContext | None
+) -> None:
     """Run one turn, putting its text deltas on `queue`, then an error if any, then _END.
 
     Runs as the student's registered task, so a newer request (or this request's
@@ -223,8 +229,10 @@ async def _run_generation(queue: asyncio.Queue, student_id: int, message: str) -
     try:
         # The task owns its db session; it can outlive the request that started it.
         async with database.async_session() as db:
-            session_id = await resolve_active_session(db, student_id)
-            async for token in stream_chat_turn(db, student_id, message, session_id):
+            session_id = await resolve_active_session(
+                db, student_id, course.course_id if course else None
+            )
+            async for token in stream_chat_turn(db, student_id, message, session_id, course):
                 queue.put_nowait(token)
     except Exception as exc:
         queue.put_nowait(exc)
@@ -236,9 +244,12 @@ async def _start_generation(
     request: ChatCompletionRequest, message: str, header_user_id: str | None = None
 ) -> tuple[asyncio.Task, asyncio.Queue]:
     student_id = await _resolve_student_id(header_user_id, request.user)
+    course = parse_course_context(
+        _message_text(m) for m in request.messages if m.role == "system"
+    )
     queue: asyncio.Queue = asyncio.Queue()
     task = await generations.start(
-        student_id, lambda: _run_generation(queue, student_id, message)
+        student_id, lambda: _run_generation(queue, student_id, message, course)
     )
     return task, queue
 

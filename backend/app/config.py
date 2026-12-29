@@ -71,6 +71,9 @@ class Settings(BaseSettings):
     # the check (local dev only; a warning is logged at startup). Set it in
     # production.
     provider_api_key: str = ""
+    # Characters of the open unit's content added to the system prompt. The
+    # context window (OLLAMA_CONTEXT_LENGTH) also has to hold the whole session.
+    course_context_max_chars: int = 4000
 
     # -- Sessions --------------------------------------------------------------
     # Transports that do not track sessions themselves (the Open edX provider

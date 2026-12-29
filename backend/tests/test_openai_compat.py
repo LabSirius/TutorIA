@@ -1064,3 +1064,128 @@ async def test_chat_completions_rejects_non_integer_numeric_body_user(client, db
 
     assert response.status_code == 422
     assert await _students(db) == []
+
+
+# --- Course of the request ---------------------------------------------------
+
+
+def _course_message(course_id: str, course_name: str, section_name: str, text: str = "") -> dict:
+    """System message openedx-tutoria-plugin sends on every turn."""
+    import json
+
+    content = json.dumps({
+        "unit_id": course_id.replace("course-v1:", "block-v1:") + "+type@vertical+block@u1",
+        "display_name": "Unidad abierta",
+        "blocks": [{"type": "html", "title": "Lectura", "text": text}],
+        "tutoria_course": {
+            "course_id": course_id, "course_name": course_name, "section_name": section_name,
+        },
+    }, ensure_ascii=False)
+    return {"role": "system", "content": content}
+
+
+BIOLOGY = _course_message(
+    "course-v1:UTP+BIO101+2026_1", "Biología celular", "Unidad 1: La célula",
+    "La mitocondria produce ATP.",
+)
+HISTORY_COURSE = _course_message(
+    "course-v1:UTP+HIS200+2026_1", "Historia de Colombia", "Unidad 3: La Independencia"
+)
+
+
+async def _ask(client, message: str, *system_messages: dict, stream: bool = True):
+    """Send one chat turn; returns the system prompt the LLM got."""
+    seen = []
+    provider = _StreamingProvider(["Claro."])
+    stream_reply = provider.stream
+
+    def stream_and_record(messages, system_prompt, **kwargs):
+        seen.append(system_prompt)
+        return stream_reply(messages, system_prompt, **kwargs)
+
+    provider.stream = stream_and_record
+    with patch(LLM_PATCH, return_value=provider):
+        response = await client.post("/v1/chat/completions", json={
+            "model": "tutoria",
+            "messages": [*system_messages, {"role": "user", "content": message}],
+            "stream": stream,
+        })
+    assert response.status_code == 200
+    assert "Claro." in response.text
+    (system_prompt,) = seen
+    return system_prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_course_reaches_the_system_prompt_on_every_turn(
+    client, db, seeded_prompts, stream
+):
+    student = await _create_student(db, "Ana", "ana@test.com")
+    framework_prompt = {"role": "system", "content": "You are a helpful assistant."}
+
+    for message in ("Hola", "¿Qué es una célula?"):
+        prompt = await _ask(client, message, framework_prompt, BIOLOGY, stream=stream)
+        assert "Módulo: Unidad 1: La célula." in prompt
+        base, course = prompt.split("CURSO ACTUAL")
+        assert base.startswith("Eres TutorIA")
+        assert "- Curso: Biología celular" in course
+        assert "- Sección: Unidad 1: La célula" in course
+        assert "- Unidad: Unidad abierta" in course
+        assert "La mitocondria produce ATP." in course
+        assert "sobre la materia de este curso" in course
+        assert "You are a helpful assistant." not in prompt
+
+    (session,) = await _sessions_of(db, student.id)
+    assert session.external_course_id == "course-v1:UTP+BIO101+2026_1"
+    # Only the conversation is saved.
+    assert [m["role"] for m in session.message_history] == ["user", "assistant"] * 2
+
+
+@pytest.mark.asyncio
+async def test_each_course_keeps_its_own_session(client, db, seeded_prompts):
+    student = await _create_student(db, "Ana", "ana@test.com")
+
+    await _ask(client, "Hola biología", BIOLOGY)
+    await _ask(client, "Hola historia", HISTORY_COURSE)
+    prompt = await _ask(client, "Sigo con biología", BIOLOGY)
+    assert "Historia de Colombia" not in prompt
+
+    sessions = {s.external_course_id: s for s in await _sessions_of(db, student.id)}
+    assert len(sessions) == 2
+    assert {s.status for s in sessions.values()} == {"active"}
+    said = {
+        course_id: [m["content"] for m in s.message_history if m["role"] == "user"]
+        for course_id, s in sessions.items()
+    }
+    assert said == {
+        "course-v1:UTP+BIO101+2026_1": ["Hola biología", "Sigo con biología"],
+        "course-v1:UTP+HIS200+2026_1": ["Hola historia"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_request_without_course_continues_the_latest_session(client, db, seeded_prompts):
+    student = await _create_student(db, "Ana", "ana@test.com")
+
+    await _ask(client, "Hola biología", BIOLOGY)
+    await _ask(client, "Hola historia", HISTORY_COURSE)
+    prompt = await _ask(client, "Sigamos", {"role": "system", "content": "{'roto': "})
+    assert "CURSO ACTUAL" not in prompt
+
+    sessions = {s.external_course_id: s for s in await _sessions_of(db, student.id)}
+    assert len(sessions) == 2
+    assert sessions["course-v1:UTP+HIS200+2026_1"].message_history[-2]["content"] == "Sigamos"
+
+
+@pytest.mark.asyncio
+async def test_a_course_does_not_take_over_a_session_without_one(client, db, seeded_prompts):
+    student = await _create_student(db, "Ana", "ana@test.com")
+    old = await _create_session(db, student.id, last_activity_minutes_ago=5)
+
+    await _ask(client, "Hola biología", BIOLOGY)
+
+    sessions = {s.id: s for s in await _sessions_of(db, student.id)}
+    assert len(sessions) == 2
+    assert sessions[old.id].external_course_id is None
+    assert len(sessions[old.id].message_history) == 2

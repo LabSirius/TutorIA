@@ -30,6 +30,7 @@ from app.services import (
     prompt_manager,
     rag_service,
 )
+from app.services.course_context import CourseContext, course_prompt
 from app.services.diagnostic_units import find_unit
 from app.services.router_service import request_router
 from app.services.student_signals import detect_signals
@@ -68,15 +69,20 @@ _TURN_TEMPLATE = (
 )
 
 
-def _module_context(module: Module | None) -> dict[str, str]:
+def _module_context(module: Module | None, course: CourseContext | None) -> dict[str, str]:
     """Prompt variables about the module, from the guide's data for its unit.
 
-    Open edX sessions have no module yet (Phase 5), so the topic is whatever the
-    student asks for.
+    In an Open edX course the module is the section being viewed. The guide's unit
+    can be a section, a subsection or a unit there; a course the guide does not
+    cover gets no typical errors rather than made-up ones.
     """
-    unit = (find_unit(module.name) if module else None) or {}
+    names = [module.name] if module else []
+    if course:
+        names = [course.section_name, course.subsection_name, course.unit_name, *names]
+    unit = next((found for name in names if name and (found := find_unit(name))), {})
+    module_name = (course.section_name if course else None) or (module.name if module else None)
     return {
-        "nombre_modulo": module.name if module else "el tema que mencione el estudiante",
+        "nombre_modulo": module_name or "el tema que mencione el estudiante",
         "prerrequisitos_concepto": unit.get("prerrequisitos_concepto", "(sin registrar)"),
         "errores_tipicos_concepto": unit.get("errores_tipicos_concepto", "(sin registrar)"),
         "objetivos_aprendizaje_modulo": unit.get(
@@ -162,8 +168,13 @@ def _last_activity(session: Session) -> datetime:
     return session.started_at
 
 
-async def resolve_active_session(db: AsyncSession, student_id: int) -> int | None:
+async def resolve_active_session(
+    db: AsyncSession, student_id: int, external_course_id: str | None = None
+) -> int | None:
     """Session to continue for a transport that does not track sessions itself.
+
+    Each Open edX course keeps its own session: with `external_course_id` only the
+    sessions of that course count. Without it, the latest of any course does.
 
     Reuses the student's most recent active session while its last activity is
     within SESSION_INACTIVITY_MINUTES. Otherwise that session is closed (status
@@ -171,11 +182,11 @@ async def resolve_active_session(db: AsyncSession, student_id: int) -> int | Non
     turn starts a new session. Transports that receive an explicit session_id
     (/api/chat, the MCP tool) do not use this.
     """
+    query = select(Session).where(Session.student_id == student_id, Session.status == "active")
+    if external_course_id is not None:
+        query = query.where(Session.external_course_id == external_course_id)
     session = await db.scalar(
-        select(Session)
-        .where(Session.student_id == student_id, Session.status == "active")
-        .order_by(Session.started_at.desc(), Session.id.desc())
-        .limit(1)
+        query.order_by(Session.started_at.desc(), Session.id.desc()).limit(1)
     )
     if session is None:
         return None
@@ -217,9 +228,11 @@ async def prepare_chat_turn(
     student_id: int,
     message: str,
     session_id: int | None = None,
+    course: CourseContext | None = None,
 ) -> PreparedChatTurn:
     """Validate student/session, pick the strategy and build the LLM input.
 
+    `course` is the Open edX course the student is in, when the transport knows it.
     Nothing is persisted here except a new (flushed, uncommitted) session.
     """
     student = await db.get(Student, student_id)
@@ -231,7 +244,11 @@ async def prepare_chat_turn(
         if not session or session.student_id != student.id:
             raise SessionNotFound(session_id)
     else:
-        session = Session(student_id=student.id, message_history=[])
+        session = Session(
+            student_id=student.id,
+            external_course_id=course.course_id if course else None,
+            message_history=[],
+        )
         db.add(session)
         await db.flush()
 
@@ -250,7 +267,7 @@ async def prepare_chat_turn(
     )
 
     module = await db.get(Module, session.module_id) if session.module_id else None
-    student_context = {"student_name": student.name, **_module_context(module)}
+    student_context = {"student_name": student.name, **_module_context(module, course)}
     # The identity and permanent rules are the same on every turn; the strategy
     # changes from turn to turn.
     system_prompt, turn_instructions = [
@@ -261,6 +278,10 @@ async def prepare_chat_turn(
     ]
     if prompt_type == "diagnostic":
         turn_instructions += "\n\n" + prompt_manager.diagnostic_progress(diagnostic_questions)
+    if course:
+        # In the system prompt because it only changes when the student opens
+        # another unit, so Ollama can reuse it from one turn to the next.
+        system_prompt += "\n\n" + course_prompt(course)
 
     # Retrieve curricular context (RAG) only when the session is scoped to a
     # module — semantic search is module-scoped by design.
@@ -287,7 +308,7 @@ async def prepare_chat_turn(
         {"role": msg["role"], "content": msg["content"]}
         for msg in history
     ]
-    # The strategy and the course material travel next to the student's message,
+    # The strategy and the retrieved material travel next to the student's message,
     # not in the system prompt: a small model follows recent instructions better,
     # and an unchanged beginning lets Ollama reuse what it already processed
     # instead of rereading the whole session. Only the student's words are saved.
@@ -383,8 +404,9 @@ async def process_chat_turn(
     student_id: int,
     message: str,
     session_id: int | None = None,
+    course: CourseContext | None = None,
 ) -> ChatTurnResult:
-    turn = await prepare_chat_turn(db, student_id, message, session_id)
+    turn = await prepare_chat_turn(db, student_id, message, session_id, course)
     if turn.fixed_reply:
         return await finalize_chat_turn(db, turn, turn.fixed_reply)
     provider = llm_service.get_provider(turn.provider_name)
@@ -399,6 +421,7 @@ async def stream_chat_turn(
     student_id: int,
     message: str,
     session_id: int | None = None,
+    course: CourseContext | None = None,
 ) -> AsyncIterator[str]:
     """Same turn as process_chat_turn, yielding the reply as LLM text deltas.
 
@@ -406,7 +429,7 @@ async def stream_chat_turn(
     consumer stops early (client disconnected), the LLM stream is closed and
     the partial reply is persisted as interrupted.
     """
-    turn = await prepare_chat_turn(db, student_id, message, session_id)
+    turn = await prepare_chat_turn(db, student_id, message, session_id, course)
     if turn.fixed_reply:
         # Saved before sending: the teacher must see it even if the student leaves.
         await finalize_chat_turn(db, turn, turn.fixed_reply)
