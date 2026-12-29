@@ -3,11 +3,12 @@
 > Guía paso a paso para construir TutorIA.
 > Cada fase pendiente incluye el **prompt exacto** que debes darle a Claude Code en VS Code.
 >
-> **Actualizado el 28 de diciembre de 2026.** Integración de punta a punta con Open edX
-> Verawood lograda (3.III/3.IV). De la Fase 3b ya están hechos el streaming real, la ventana
-> de contexto, la gestión de sesiones, la **identidad real del estudiante** (vía el plugin
-> propio `openedx-tutoria-plugin`) y la **autenticación** del provider; queda reconstruir la
-> imagen `openedx` para que el plugin quede instalado de forma permanente.
+> **Actualizado el 29 de diciembre de 2026.** **FASE 3 completada:** integración de punta a
+> punta con Open edX Verawood (3.III/3.IV) y Fase 3b cerrada: streaming real, ventana de
+> contexto, gestión de sesiones, **identidad real del estudiante** (vía el plugin propio
+> `openedx-tutoria-plugin` 0.1.1, ya incluido en la imagen `openedx`) y **autenticación** del
+> provider. Flujo documentado en [`openedx/README.md`](../openedx/README.md). Siguiente paso:
+> **FASE 4**.
 > Referencias: [Requerimientos V2](TutorIA_Requerimientos_V2.md) · [Marco Pedagógico V2](MArco_V2_texto.md)
 
 ---
@@ -19,7 +20,7 @@
 | **FASE 0** — Contexto | ✅ Completada |
 | **FASE 1** — Backend (API + BD + LLM) | ✅ Completada |
 | **FASE 2** — Refactor a Requerimientos V2 | ✅ Completada (8 commits) |
-| **FASE 3** — Integración con Open edX (Verawood, TutorIA como *provider*) | 🟡 3.I–3.IV ✅. Fase 3b: streaming real ✅, ventana de contexto ✅, sesiones ✅, identidad real ✅, autenticación del provider ✅; **falta reconstruir la imagen `openedx` con el plugin 0.1.1** |
+| **FASE 3** — Integración con Open edX (Verawood, TutorIA como *provider*) | ✅ Completada (3.I–3.IV y 3b: streaming real, ventana de contexto, sesiones, identidad real, autenticación del provider, imagen `openedx` con el plugin 0.1.1) |
 | **FASE 4** — Prompts pedagógicos | 🟡 Infraestructura lista; **falta la redacción pedagógica** |
 | **FASE 5** — RAG: contenido pedagógico | 🟡 Pipeline listo; **falta el contenido + CLI de ingesta** |
 | **FASE 6** — Panel docente + Analytics | 🟡 Endpoints listos; **falta la UI** |
@@ -32,9 +33,10 @@
 el chat de un curso de Open edX y TutorIA responde con el modelo local, en streaming real,
 sin que ningún dato salga de la infraestructura del proyecto. Cada estudiante ya es **él
 mismo** en TutorIA (identidad) y TutorIA solo atiende peticiones con la clave del provider
-(autenticación). Para cerrar la Fase 3 falta dejar el plugin instalado de forma permanente
-(reconstruir la imagen `openedx`). Luego, lo que más mejora la experiencia es
-**lo que viaja por la tubería**: prompts reales (FASE 4) y contenido curricular (FASE 5).
+(autenticación), y el plugin ya está instalado de forma permanente en la imagen `openedx`.
+La FASE 3 está cerrada. Lo que más mejora la experiencia ahora es **lo que viaja por la
+tubería**: el siguiente paso es la **FASE 4** (prompts reales), en paralelo con el contenido
+curricular (FASE 5).
 
 ---
 
@@ -43,7 +45,7 @@ mismo** en TutorIA (identidad) y TutorIA solo atiende peticiones con la clave de
 ```
 FASE 0 → FASE 1 → FASE 2 → FASE 3 → FASE 4 → FASE 5 → FASE 6 → FASE 7 → FASE 8
 Contexto Backend  RefactorV2 OpenedX  Prompts  RAG     Panel    Evals    Deploy
-  ✅       ✅        ✅      🟡(3b)    🟡      🟡       🟡       ⬜       ⬜
+  ✅       ✅        ✅      ✅        🟡      🟡       🟡       ⬜       ⬜
 ```
 
 ---
@@ -184,7 +186,7 @@ con los Requerimientos V2. Adelantó además el código del pipeline RAG.
 
 ---
 
-## FASE 3 — Integración con Open edX (Verawood, TutorIA como *provider*) 🟡
+## FASE 3 — Integración con Open edX (Verawood, TutorIA como *provider*) ✅
 
 Prioridad por directriz del Dr. José Jaramillo: descubrir bloqueos técnicos temprano y
 habilitar un demo tangible del sistema funcionando de punta a punta. **Logrado el 27-10-2026.**
@@ -313,7 +315,7 @@ sale de la infraestructura del proyecto.
 - **Latencia:** depende del número de tokens generados; se aborda con streaming real (hecho),
   prompts de turnos cortos (FASE 4) y GPU en Azure (FASE 8).
 
-### Sub-fase 3b — Pendientes de integración
+### Sub-fase 3b — Pendientes de integración ✅ (29-12-2026)
 
 **Hechos ✅:**
 
@@ -337,13 +339,13 @@ sale de la infraestructura del proyecto.
    `external_user_id` (ver *Diseño*).
 7. **Autenticación del provider:** con `PROVIDER_API_KEY` definido, `/v1/chat/completions`
    exige `Authorization: Bearer <clave>` y responde 401 sin ella (cubierto por los tests).
+8. **Imagen `openedx` reconstruida** con el plugin 0.1.1 (vía
+   `OPENEDX_EXTRA_PIP_REQUIREMENTS`, fijado al commit `c7d6536`): el plugin queda instalado
+   de forma permanente y sobrevive a recrear el contenedor.
+9. **Flujo documentado** en [`openedx/README.md`](../openedx/README.md): flujo, identidad,
+   autenticación, configuración y verificación con dos usuarios.
 
-**Falta ⬜:**
-
-- **Reconstruir la imagen `openedx`** para que el plugin 0.1.1 quede instalado de forma
-  permanente. Hoy solo está instalado en el contenedor LMS en ejecución, así que se pierde
-  al recrear el contenedor.
-- Documentar el flujo en `openedx/README.md`.
+**Falta:** nada. ✅
 
 **Hallazgo de la investigación del código del framework (v2.6.0):** el framework **no envía
 ninguna identidad del usuario** al provider. A la llamada al modelo solo le pasa la
@@ -388,6 +390,10 @@ de extensión del framework (el ejemplo oficial es `openedx-ai-badges`).
 **Verificación de punta a punta (3.IV bis) ✅ (28-12-2026):** dos usuarios reales de Open edX
 (ids **11** y **12**) se resolvieron en dos `Student` distintos de TutorIA (**3** y **4**),
 cada uno con su propia sesión.
+
+**Verificación tras el rebuild ✅ (29-12-2026):** la imagen `openedx` reporta
+`openedx-tutoria-plugin` 0.1.1, y los usuarios **11** y **12** volvieron a resolverse en los
+estudiantes **3** y **4**, en sesiones nuevas.
 
 ### Contribución al proyecto `openedx-ai-extensions` — 💡 DESEABLE (no bloquea)
 
@@ -675,7 +681,7 @@ Do not add any Co-Authored-By trailer or any Claude/AI attribution to commit mes
 | Instalación/config de `openedx-ai-extensions` (provider, profile, scope) | Sofía (Tutor + Django admin) | 3 ✅ |
 | Ventana de contexto + sesiones + una-generación-por-estudiante | Claude Code | 3b ✅ |
 | Plugin `openedx-tutoria-plugin` 0.1.1 (identidad por `X-TutorIA-User-Id`) + auth + `Student` por `external_user_id` | Claude Code + Sofía | 3b ✅ |
-| **Rebuild de la imagen `openedx` con el plugin 0.1.1** | Sofía (Tutor) | **3b ⬜** |
+| Rebuild de la imagen `openedx` con el plugin 0.1.1 + `openedx/README.md` | Sofía (Tutor) + Claude Code | 3b ✅ |
 | Contribución del punto de enganche al framework | Claude Chat + Sofía | 3b 💡 deseable |
 | **Diseño de prompts pedagógicos** | **Claude Chat + Dra. Grajales** | **4 🟡** |
 | **Contenido de asignaturas** + CLI de ingesta | **Claude Chat → archivos** + Claude Code | **5 🟡** |
@@ -692,14 +698,14 @@ Do not add any Co-Authored-By trailer or any Claude/AI attribution to commit mes
 - [x] **FASE 1** — Backend funcional: `POST /api/chat` responde
 - [x] **FASE 2** — Refactor V2: PostgreSQL+pgvector, prompts en BD, gamificación,
       trazabilidad, pasarela Open edX
-- [ ] **FASE 3** — TutorIA integrado en Open edX Verawood
+- [x] **FASE 3** — TutorIA integrado en Open edX Verawood
   - [x] 3.I — Migración a Verawood + validación de esquemas
   - [x] 3.II — Servidor MCP de TutorIA, probado con cliente MCP
   - [x] 3.III — Endpoint `/v1/chat/completions` (SSE) + framework configurado (provider `tutoria`, profile `tutoria-chat`, scope `ai-assist-button`)
   - [x] 3.IV — Prueba de punta a punta dentro del curso (27-10-2026)
   - [x] 3b — Streaming real, ventana de contexto 8192, sesiones por inactividad, una generación por estudiante
   - [x] 3b — Identidad real (plugin `openedx-tutoria-plugin` 0.1.1, cabecera `X-TutorIA-User-Id`) + autenticación del provider + `Student` por `external_user_id` (verificado el 28-12-2026)
-  - [ ] 3b — Reconstruir la imagen `openedx` para que el plugin 0.1.1 quede instalado de forma permanente
+  - [x] 3b — Imagen `openedx` reconstruida con el plugin 0.1.1 (verificado el 29-12-2026) + flujo documentado en `openedx/README.md`
 - [ ] **FASE 4** — Los 10 prompts redactados y validados; el agente se comporta como tutor
 - [ ] **FASE 5** — Contenido ingestado; el agente cita material de los módulos
 - [ ] **FASE 6** — La docente ve estadísticas, transcripciones y edita prompts
@@ -713,7 +719,7 @@ Do not add any Co-Authored-By trailer or any Claude/AI attribution to commit mes
 | Tema | Detalle | Estado |
 |---|---|---|
 | Identidad del estudiante | El framework no envía identidad → **plugin propio `openedx-tutoria-plugin` 0.1.1**, que manda el id de Open edX en la cabecera `X-TutorIA-User-Id` (LiteLLM descarta `user` con `hosted_vllm`); TutorIA resuelve el `Student` por `external_user_id`. `OPENEDX_DEFAULT_STUDENT_ID=2` queda solo como respaldo. | ✅ Fase 3b |
-| **Plugin no persistente** | El plugin 0.1.1 solo está instalado en el contenedor LMS en ejecución. Reconstruir la imagen `openedx` (vía `OPENEDX_EXTRA_PIP_REQUIREMENTS`) para que sea permanente. | 🔴 Fase 3b |
+| Plugin no persistente | Imagen `openedx` reconstruida con el plugin 0.1.1 (vía `OPENEDX_EXTRA_PIP_REQUIREMENTS`, commit `c7d6536`); verificado el 29-12-2026. | ✅ Resuelto |
 | **Autenticación** | Endpoint provider: resuelto con el `API_KEY` del provider (`PROVIDER_API_KEY`) ✅. `X-Teacher-Id` / `X-Admin-Token` siguen siendo placeholders. **Máxima prioridad** antes de datos reales. | 🟡 Provider ✅; resto pendiente |
 | Plugin propio: acoplamiento | El orquestador copia `run()` del framework (~40 líneas). Fijar versión 2.6.0 + test que avise si cambia. Mitigable con la contribución del punto de enganche (deseable). | 🟡 Fase 3b |
 | Generación por estudiante multi-worker | `generation_registry` funciona con un solo worker de uvicorn. En Azure (varios workers) necesita bloqueo compartido (PostgreSQL/Redis). | 🔴 Fase 8 |
