@@ -7,7 +7,7 @@ only translate their input/output and map the domain exceptions below.
 import asyncio
 import logging
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 
 import anyio
@@ -21,6 +21,7 @@ from app.gateways.openedx_gateway.mysql_client import (
     OpenEdxMySQLClient,
     OpenEdxMySQLUnavailableError,
 )
+from app.models.module import Module
 from app.models.session import Session
 from app.models.student import Student
 from app.services import (
@@ -29,7 +30,9 @@ from app.services import (
     prompt_manager,
     rag_service,
 )
+from app.services.diagnostic_units import find_unit
 from app.services.router_service import request_router
+from app.services.student_signals import detect_signals
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +43,46 @@ class StudentNotFound(Exception):
 
 class SessionNotFound(Exception):
     """The requested session does not exist or belongs to another student."""
+
+
+# Sent as is, without the LLM, when the message shows a crisis signal (Marco V2,
+# section 9, É·5). In tests with llama3.2 the model blamed the course and never
+# referred the student to anyone; this must not depend on a small model.
+# PENDING: Dra. Grajales approves the text and UTP confirms the contact details.
+CRISIS_REPLY = (
+    "Me preocupa lo que me cuentas y me alegra que lo hayas dicho. Soy una "
+    "inteligencia artificial y no puedo darte la ayuda que mereces en este "
+    "momento, pero hay personas que sí pueden.\n\n"
+    "Si estás en peligro ahora, llama al 123. Si puedes, busca también a alguien "
+    "de confianza para que te acompañe. Los servicios de bienestar universitario "
+    "de la UTP pueden orientarte.\n\n"
+    "El curso puede esperar. ¿Hay alguien cerca con quien puedas estar ahora?"
+)
+
+# How the turn's strategy is sent to the model along with the student's message.
+_TURN_TEMPLATE = (
+    "[Instrucciones internas para tu próxima respuesta. No las menciones.]\n"
+    "{instructions}\n\n"
+    "[Mensaje del estudiante]\n"
+    "{message}"
+)
+
+
+def _module_context(module: Module | None) -> dict[str, str]:
+    """Prompt variables about the module, from the guide's data for its unit.
+
+    Open edX sessions have no module yet (Phase 5), so the topic is whatever the
+    student asks for.
+    """
+    unit = (find_unit(module.name) if module else None) or {}
+    return {
+        "nombre_modulo": module.name if module else "el tema que mencione el estudiante",
+        "prerrequisitos_concepto": unit.get("prerrequisitos_concepto", "(sin registrar)"),
+        "errores_tipicos_concepto": unit.get("errores_tipicos_concepto", "(sin registrar)"),
+        "objetivos_aprendizaje_modulo": unit.get(
+            "objetivos_aprendizaje_modulo", "(sin registrar)"
+        ),
+    }
 
 
 @dataclass
@@ -166,6 +209,7 @@ class PreparedChatTurn:
     llm_messages: list[dict]
     provider_name: str
     user_entry: dict
+    fixed_reply: str | None = None
 
 
 async def prepare_chat_turn(
@@ -194,17 +238,29 @@ async def prepare_chat_turn(
     history = session.message_history or []
     is_first = len(history) == 0
 
+    previous = next((m for m in reversed(history) if m["role"] == "assistant"), {})
+    signals = detect_signals(message, previous.get("content"))
+    diagnostic_questions = sum(m.get("prompt_key") == "diagnostic" for m in history)
     prompt_type = prompt_manager.select_prompt_type(
         student_level=student.global_level,
         is_first_interaction=is_first,
+        previous_prompt_type=previous.get("prompt_key"),
+        diagnostic_questions=diagnostic_questions,
+        **asdict(signals),
     )
 
-    student_context = {
-        "student_name": student.name,
-        "student_level": student.global_level,
-        "module_name": "",
-    }
-    system_prompt = await prompt_manager.get_prompt(prompt_type, student_context)
+    module = await db.get(Module, session.module_id) if session.module_id else None
+    student_context = {"student_name": student.name, **_module_context(module)}
+    # The identity and permanent rules are the same on every turn; the strategy
+    # changes from turn to turn.
+    system_prompt, turn_instructions = [
+        prompt_manager.select_level(
+            await prompt_manager.get_prompt(key, student_context), student.global_level
+        )
+        for key in ("system_base", prompt_type)
+    ]
+    if prompt_type == "diagnostic":
+        turn_instructions += "\n\n" + prompt_manager.diagnostic_progress(diagnostic_questions)
 
     # Retrieve curricular context (RAG) only when the session is scoped to a
     # module — semantic search is module-scoped by design.
@@ -213,10 +269,9 @@ async def prepare_chat_turn(
             message, module_id=session.module_id
         )
         if chunks:
-            context_block = "\n\n---\nMaterial de referencia:\n" + "\n---\n".join(
+            turn_instructions += "\n\n---\nMaterial de referencia:\n" + "\n---\n".join(
                 chunk.chunk_text for chunk in chunks
             )
-            system_prompt += context_block
 
     # prompt_key is null on student turns: the pedagogical strategy applies to
     # the agent's reply, not to what the student wrote (RF-18 traceability).
@@ -230,8 +285,20 @@ async def prepare_chat_turn(
     # The full session history goes to the LLM, never truncated.
     llm_messages = [
         {"role": msg["role"], "content": msg["content"]}
-        for msg in [*history, user_entry]
+        for msg in history
     ]
+    # The strategy and the course material travel next to the student's message,
+    # not in the system prompt: a small model follows recent instructions better,
+    # and an unchanged beginning lets Ollama reuse what it already processed
+    # instead of rereading the whole session. Only the student's words are saved.
+    llm_messages.append(
+        {
+            "role": "user",
+            "content": _TURN_TEMPLATE.format(
+                instructions=turn_instructions, message=message
+            ),
+        }
+    )
 
     # Choose the LLM provider (always "ollama" today; RF-23 will route complex
     # queries to Claude in a future phase).
@@ -246,6 +313,7 @@ async def prepare_chat_turn(
         llm_messages=llm_messages,
         provider_name=provider_name,
         user_entry=user_entry,
+        fixed_reply=CRISIS_REPLY if signals.expressed_crisis else None,
     )
 
 
@@ -317,6 +385,8 @@ async def process_chat_turn(
     session_id: int | None = None,
 ) -> ChatTurnResult:
     turn = await prepare_chat_turn(db, student_id, message, session_id)
+    if turn.fixed_reply:
+        return await finalize_chat_turn(db, turn, turn.fixed_reply)
     provider = llm_service.get_provider(turn.provider_name)
     reply = await provider.generate(
         turn.llm_messages, turn.system_prompt, temperature=settings.llm_temperature
@@ -337,6 +407,11 @@ async def stream_chat_turn(
     the partial reply is persisted as interrupted.
     """
     turn = await prepare_chat_turn(db, student_id, message, session_id)
+    if turn.fixed_reply:
+        # Saved before sending: the teacher must see it even if the student leaves.
+        await finalize_chat_turn(db, turn, turn.fixed_reply)
+        yield turn.fixed_reply
+        return
     provider = llm_service.get_provider(turn.provider_name)
     tokens = provider.stream(
         turn.llm_messages, turn.system_prompt, temperature=settings.llm_temperature

@@ -116,3 +116,66 @@ async def test_seed_prompt_templates_lands_ten_active_and_is_idempotent(db):
         await db.execute(select(func.count()).select_from(PromptTemplate))
     ).scalar()
     assert total == 10
+
+
+async def test_seed_updates_old_content_but_never_a_human_edit(db):
+    from app.db.seeds.prompt_templates import (
+        PROMPT_SEED,
+        seed_prompt_templates,
+        update_seeded_prompts,
+    )
+    from app.models.prompt_template import PromptTemplate, PromptTemplateHistory
+
+    await seed_prompt_templates(db)
+    rows = {
+        t.key: t for t in (await db.execute(select(PromptTemplate))).scalars().all()
+    }
+    rows["socratic"].content = "[PLACEHOLDER]"
+    rows["diagnostic"].content = "Editado por la docente"
+    rows["diagnostic"].updated_by = "docente"
+    await db.commit()
+
+    assert await update_seeded_prompts(db) == 1
+    await db.commit()
+    assert rows["socratic"].content == dict(PROMPT_SEED)["socratic"]
+    assert rows["socratic"].version == 2
+    assert rows["diagnostic"].content == "Editado por la docente"
+    history = (await db.execute(select(PromptTemplateHistory))).scalars().all()
+    assert [(h.content, h.version) for h in history] == [("[PLACEHOLDER]", 1)]
+    assert await update_seeded_prompts(db) == 0
+
+
+# ---------------------------------------------------------------------------
+# Prompt content and level sections
+# ---------------------------------------------------------------------------
+
+def test_seeded_prompts_only_use_variables_the_chat_provides():
+    import re
+
+    from app.db.seeds.prompt_templates import PROMPT_SEED
+
+    for key, content in PROMPT_SEED:
+        assert set(re.findall(r"\{\{(\w+)\}\}", content)) <= prompt_manager.PROMPT_VARIABLES, key
+        assert "PLACEHOLDER" not in content
+
+
+def test_select_level_keeps_common_text_and_only_one_level():
+    content = "Común\n### NIVEL BÁSICO\nbásico\n### NIVEL AVANZADO\navanzado\n### SIEMPRE\nfinal"
+    assert prompt_manager.select_level(content, "beginner") == "Común\nbásico\nfinal"
+    assert prompt_manager.select_level(content, "advanced") == "Común\navanzado\nfinal"
+    assert prompt_manager.select_level("sin secciones", "advanced") == "sin secciones"
+
+
+def test_diagnostic_continues_until_four_questions_or_dont_know():
+    choose = prompt_manager.select_prompt_type
+    turn = {"previous_prompt_type": "diagnostic", "answered_question": True}
+    assert choose(**turn, diagnostic_questions=1) == "diagnostic"
+    assert choose(**turn, diagnostic_questions=4) == "basic_explanation"
+    assert choose(**turn, diagnostic_questions=1, said_dont_know=True) == "basic_explanation"
+
+
+def test_crisis_outranks_the_diagnostic():
+    assert (
+        prompt_manager.select_prompt_type(is_first_interaction=True, expressed_crisis=True)
+        == "risk_alert"
+    )

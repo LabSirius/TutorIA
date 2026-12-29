@@ -190,3 +190,67 @@ async def test_mcp_tool_honors_explicit_session_id_past_inactivity_limit(db, see
     assert reloaded.status == "active"
     assert reloaded.ended_at is None
     assert len(reloaded.message_history) == 4
+
+
+@pytest.mark.asyncio
+async def test_chat_sends_base_prompt_strategy_and_unit_data(client, db, seeded_prompts):
+    from app.models.module import Module, Subject
+    from app.models.session import Session
+    from app.models.student import Student
+
+    student = Student(name="Rosa", email="rosa@test.com")
+    subject = Subject(name="Programación I")
+    db.add_all([student, subject])
+    await db.flush()
+    module = Module(subject_id=subject.id, name="Unidad 4 — Funciones")
+    db.add(module)
+    await db.flush()
+    session = Session(student_id=student.id, module_id=module.id, message_history=[])
+    db.add(session)
+    await db.commit()
+
+    provider = _mock_llm_provider("¿Qué hace return? A) ... B) ... C) ... D) No lo sé")
+    with (
+        patch("app.services.chat_service.llm_service.get_provider", return_value=provider),
+        patch("app.services.chat_service.rag_service.search_context", AsyncMock(return_value=[])),
+    ):
+        await client.post("/api/chat", json={
+            "student_id": student.id, "message": "Hola", "session_id": session.id,
+        })
+        messages, system_prompt = provider.generate.call_args.args
+        second = await client.post("/api/chat", json={
+            "student_id": student.id, "message": "A", "session_id": session.id,
+        })
+        second_messages = provider.generate.call_args.args[0]
+
+    assert "Rosa" in system_prompt and "NIVEL BÁSICO" in system_prompt
+    assert "NIVEL AVANZADO" not in system_prompt
+    assert "Olvida el return" in messages[-1]["content"]
+    assert "{{" not in system_prompt + messages[-1]["content"]
+    assert second.json()["prompt_type_used"] == "diagnostic"
+    # Only the student's words are kept in the history, not the instructions.
+    assert second_messages[0] == {"role": "user", "content": "Hola"}
+
+
+@pytest.mark.asyncio
+async def test_crisis_gets_the_fixed_reply_without_the_llm(client, db, seeded_prompts):
+    from app.models.student import Student
+    from app.services import chat_service
+
+    student = Student(name="Leo", email="leo@test.com")
+    db.add(student)
+    await db.commit()
+
+    provider = _mock_llm_provider("no debe usarse")
+    with patch("app.services.chat_service.llm_service.get_provider", return_value=provider):
+        response = await client.post("/api/chat", json={
+            "student_id": student.id, "message": "Me quiero morir",
+        })
+        streamed = [
+            part async for part in chat_service.stream_chat_turn(db, student.id, "Me quiero morir")
+        ]
+
+    assert response.json()["response"] == chat_service.CRISIS_REPLY
+    assert response.json()["prompt_type_used"] == "risk_alert"
+    assert streamed == [chat_service.CRISIS_REPLY]
+    provider.generate.assert_not_called()
