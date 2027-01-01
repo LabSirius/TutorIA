@@ -119,9 +119,9 @@ backend/
 **Decisiones técnicas vigentes:**
 
 - `llm_service.py` usa la librería `openai` contra `LLM_BASE_URL`, API key `ollama`,
-  modelo `llama3.2`. Ollama se mantiene cargado entre turnos (`OLLAMA_KEEP_ALIVE=30m`) y usa
+  modelo `gemma4:e2b`. Ollama se mantiene cargado entre turnos (`OLLAMA_KEEP_ALIVE=30m`) y usa
   una ventana de contexto de **8192 tokens** (`OLLAMA_CONTEXT_LENGTH`).
-- `ollama-init` descarga **los dos modelos**: `nomic-embed-text` y `llama3.2`.
+- `ollama-init` descarga **los dos modelos**: `nomic-embed-text` y `gemma4:e2b`.
 - **PostgreSQL en todos los entornos** vía `asyncpg`. **pgvector** es el vector store.
 - Los prompts viven en la **base de datos**, no en archivos `.txt`.
 - `requirements.txt`: fastapi **>=0.118** (necesario para mantener la sesión de BD abierta

@@ -1,7 +1,9 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from app.config import settings
-from app.services.llm_service import OllamaProvider, get_provider
+from app.services.llm_service import InvalidStructuredOutput, OllamaProvider, get_provider
 
 
 def _mock_completion(content: str = "ok"):
@@ -82,8 +84,6 @@ def test_get_provider_returns_ollama_and_caches():
 
 
 def test_get_provider_unknown_raises():
-    import pytest
-
     with pytest.raises(ValueError):
         get_provider("claude")  # not implemented yet
 
@@ -131,3 +131,57 @@ async def test_stream_closed_early_closes_llm_response():
     # The HTTP response is closed, so Ollama stops generating the rest.
     fake.close.assert_awaited_once()
     assert fake.read == 1
+
+
+# --- Thinking and structured output -------------------------------------------
+
+SCHEMA = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+
+
+async def _generate_json(content, finish_reason="stop"):
+    provider = OllamaProvider()
+    completion = _mock_completion(content)
+    completion.choices[0].finish_reason = finish_reason
+    with patch.object(
+        provider._client.chat.completions, "create", new_callable=AsyncMock, return_value=completion
+    ) as create:
+        return await provider.generate([], "s", json_schema=SCHEMA), create.call_args.kwargs
+
+
+async def test_thinking_is_disabled_and_reasoning_is_not_streamed():
+    provider = OllamaProvider()
+    with patch.object(
+        provider._client.chat.completions,
+        "create",
+        new_callable=AsyncMock,
+        return_value=_mock_completion(),
+    ) as create:
+        await provider.generate([], "s")
+        assert create.call_args.kwargs["reasoning_effort"] == "none"
+        assert "response_format" not in create.call_args.kwargs
+
+        # Reasoning comes in chunks without content.
+        create.return_value = _FakeChunkStream([None, "Hola"])
+        assert [d async for d in provider.stream([], "s")] == ["Hola"]
+        assert create.call_args.kwargs["reasoning_effort"] == "none"
+
+
+async def test_structured_output_sends_the_schema():
+    reply, kwargs = await _generate_json('{"ok": true}')
+    assert reply == '{"ok": true}'
+    assert kwargs["response_format"]["type"] == "json_schema"
+    assert kwargs["response_format"]["json_schema"]["schema"] == SCHEMA
+
+
+@pytest.mark.parametrize("content,finish_reason", [
+    ('{"ok": tr', "length"),
+    ('{"ok": true}', "length"),
+    ('{"ok": tr', "stop"),
+    ("Claro, aquí está", "stop"),
+    ("[1]", "stop"),
+    ("", "stop"),
+    (None, "stop"),
+])
+async def test_broken_structured_output_is_a_failed_attempt(content, finish_reason):
+    with pytest.raises(InvalidStructuredOutput):
+        await _generate_json(content, finish_reason)

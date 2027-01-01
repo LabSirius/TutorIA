@@ -61,7 +61,7 @@ services:
     environment:
       # Point the CLI at the server container so the pull lands in its volume.
       OLLAMA_HOST: http://ollama:11434
-    entrypoint: ["/bin/sh", "-c", "ollama pull nomic-embed-text && ollama pull llama3.2"]
+    entrypoint: ["/bin/sh", "-c", "ollama pull nomic-embed-text && ollama pull gemma4:e2b"]
     restart: "no"
 
   # FastAPI backend. Joins two networks: its own stack (default / tutoria_default)
