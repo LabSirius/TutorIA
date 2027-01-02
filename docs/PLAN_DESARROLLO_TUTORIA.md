@@ -21,7 +21,7 @@
 | **FASE 1** — Backend (API + BD + LLM) | ✅ Completada |
 | **FASE 2** — Refactor a Requerimientos V2 | ✅ Completada (8 commits) |
 | **FASE 3** — Integración con Open edX (Verawood, TutorIA como *provider*) | ✅ Completada (3.I–3.IV y 3b: streaming real, ventana de contexto, sesiones, identidad real, autenticación del provider, imagen `openedx` con el plugin 0.1.1) |
-| **FASE 4** — Prompts pedagógicos | 🟡 Prompts cargados y adaptados al curso del estudiante; **falta la aprobación de la Dra. Grajales** y reconstruir la imagen `openedx` con el plugin 0.1.2 |
+| **FASE 4** — Prompts pedagógicos | 🟡 Prompts cargados y adaptados al curso; diagnóstico con banco de preguntas por unidad. **Falta la aprobación de la Dra. Grajales** |
 | **FASE 5** — RAG: contenido pedagógico | 🟡 Pipeline listo; **falta el contenido + CLI de ingesta** |
 | **FASE 6** — Panel docente + Analytics | 🟡 Endpoints listos; **falta la UI** |
 | **FASE 7** — Evals del agente | ⬜ Pendiente |
@@ -438,8 +438,13 @@ estudiantes reales.
   materia. El contenido se recorta a `COURSE_CONTEXT_MAX_CHARS` (4000).
 - Cada curso tiene su propia sesión activa (`sessions.external_course_id`, migración
   `b7d9f1a3c5e8`).
-- **Falta:** reconstruir la imagen `openedx` con el plugin `v0.1.2` y probarlo dentro de dos
-  cursos. Hasta entonces el curso solo llega en el primer turno del chat.
+- La imagen `openedx` ya tiene el plugin `v0.1.2`, con dos cursos de prueba: IA agéntica y
+  Matemática (MAT001).
+
+**Diagnóstico inicial para cualquier curso** (guía §4.1): el modelo genera un banco de preguntas
+por sección de la guía o por unidad, a pedido y en segundo plano (`diagnostic_bank.py`), y el código hace el diagnóstico
+(`diagnostic_run.py`). El nivel se guarda por estudiante y curso. Detalle en
+`docs/PROMPTS_PEDAGOGICOS.md` y [`openedx/README.md`](../openedx/README.md).
 
 > **Lección de la prueba 3.IV:** los prompts deben pedir **turnos cortos** (diagnóstico,
 > preguntas socráticas, un paso a la vez). Además de ser lo pedagógicamente correcto, reduce
@@ -465,7 +470,7 @@ Implementadas en `prompt_manager.select_prompt_type()`:
 
 | Regla (Marco V2) | Estado |
 |---|---|
-| Estudiante nuevo → `diagnostic` | ✅ |
+| Estudiante nuevo → diagnóstico | ✅ Por sección, con el banco de la unidad; lo aplica el código |
 | Expresa frustración → `risk_alert` | ✅ |
 | Responde "no sé" → `basic_explanation` | ✅ |
 | Mismo error 2+ veces → `socratic` | 🟡 Regla lista; falta contar los errores |
@@ -723,7 +728,9 @@ Do not add any Co-Authored-By trailer or any Claude/AI attribution to commit mes
 - [ ] **FASE 4** — Los 10 prompts redactados y validados; el agente se comporta como tutor
   - [x] Prompts cargados y elegidos en cada turno
   - [x] El tutor recibe el curso y la unidad del estudiante; una sesión por curso (código y tests)
-  - [ ] Imagen `openedx` con el plugin 0.1.2 y prueba en dos cursos
+  - [x] Imagen `openedx` con el plugin 0.1.2
+  - [x] Diagnóstico con banco de preguntas por unidad y nivel por curso
+  - [ ] Revisión docente de los bancos de preguntas
   - [ ] Aprobación de la Dra. Grajales
 - [ ] **FASE 5** — Contenido ingestado; el agente cita material de los módulos
 - [ ] **FASE 6** — La docente ve estadísticas, transcripciones y edita prompts
@@ -743,6 +750,9 @@ Do not add any Co-Authored-By trailer or any Claude/AI attribution to commit mes
 | Generación por estudiante multi-worker | `generation_registry` funciona con un solo worker de uvicorn. En Azure (varios workers) necesita bloqueo compartido (PostgreSQL/Redis). | 🔴 Fase 8 |
 | **Latencia en CPU** | La primera palabra ya llega en ~10 s con sesión corta (streaming real). Crece con la longitud de la sesión (el modelo relee el historial: ~10 tok/s en CPU). → **GPU en Azure** y prompts de turnos cortos. | 🔴 Bloquea el piloto |
 | Contexto del curso y latencia | El contenido de la unidad suma hasta 4000 caracteres al prompt de sistema. En CPU retrasa la primera palabra al empezar la sesión y al cambiar de unidad (Ollama relee toda la sesión). Bajar `COURSE_CONTEXT_MAX_CHARS` si molesta. | Con GPU deja de importar |
+| Memoria del modelo | `gemma4:e2b` usa unos 5 GB. En el portátil solo cabe con Studio y los dos workers de Open edX apagados (ver `openedx/README.md`). | Dimensionar en Azure (Fase 8) |
+| Bancos de preguntas con varios workers | El trabajo en segundo plano y la prioridad del estudiante funcionan con un solo worker de uvicorn, como `generation_registry`. | 🔴 Fase 8 |
+| `students.global_level` | La columna admite 20 caracteres y `intermediate_advanced` tiene 21: no se puede guardar ahí. El nivel por curso no tiene ese problema. | Pendiente |
 | Latencia residual del prompt-cache | Tras ~20 tokens, la caché de Ollama deja de coincidir y reprocesa la última respuesta (~82 s en sesiones largas). Posible causa: tokenización de acentos. Irrelevante con GPU. | Menor |
 | `uwsgi_timeout` (local) | Mini-plugin de Tutor que sube `http-timeout` a 600 s. Con streaming real probablemente ya no hace falta; verificar y quitar. | Ajuste local |
 | Responses API de LiteLLM | Con `"stream": false`, el framework falla en Open edX (`No module named 'mcp'`). Mantener `"stream": true` en el profile. | Restricción documentada |

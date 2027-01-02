@@ -4,27 +4,29 @@ Los textos vienen de dos documentos de la Dra. Luz Elena Grajales: *Lógica Peda
 
 **Estado: pendientes de aprobación de la Dra. Grajales** (guía, §9, instrucción 2). No usar con estudiantes reales antes de esa aprobación.
 
-Cada turno envía al modelo `system_base` y uno de los otros nueve, solo con la sección del nivel del estudiante. Si el estudiante llega desde un curso de Open edX, también envía el [bloque del curso](#bloque-del-curso).
+Cada turno envía al modelo `system_base` y una de las otras estrategias, solo con la sección del nivel del estudiante. Si el estudiante llega desde un curso de Open edX, también envía el [bloque del curso](#bloque-del-curso).
 
 ## Preguntas para la Dra. Grajales
 
 1. ¿Aprueba los textos y los ajustes del equipo técnico?
 2. ¿Aprueba el mensaje fijo de crisis? ¿Qué contacto de bienestar universitario debe aparecer?
-3. ¿El diagnóstico puede usar un banco de preguntas validado, en lugar de preguntas inventadas por el modelo? En las pruebas con Llama 3.2 el modelo repitió preguntas y opciones, a veces omitió «no lo sé» y siguió después de un error.
+3. ¿Aprueba que el diagnóstico use un [banco de preguntas por sección o unidad](#diagnóstico-inicial)? Antes el modelo las inventaba durante la conversación: repitió preguntas y opciones, a veces omitió «no lo sé» y siguió después de un error.
 4. ¿Con qué texto se atienden los dos niveles intermedios? Por ahora usan el del extremo más cercano.
 5. ¿Qué errores típicos se validan para Programación I, unidades 1, 6 y 8, y Matemática, unidad 7?
 6. ¿Aprueba el texto del bloque del curso?
-7. En los cursos que la guía no cubre no hay errores típicos registrados, y el diagnóstico los pide para las opciones incorrectas. ¿Quién los documenta, o cómo debe ser el diagnóstico en esos cursos?
+7. En los cursos que la guía no cubre no hay errores típicos registrados. Por ahora los propone la IA a partir del contenido de la unidad. ¿Quién debe documentarlos?
+8. ¿Se pueden usar errores típicos generados por la IA antes de que un docente los valide?
+9. ¿Es correcta la [equivalencia entre aciertos y nivel](#diagnóstico-inicial)?
+10. En Matemática, unidad 2, la guía describe así el error en las leyes de De Morgan: «confunde complemento de la unión con intersección de complementos». Esas dos expresiones son iguales: esa es la ley. ¿El error es decir que el complemento de la unión es la **unión** de los complementos?
 
 ## Cuándo se usa cada uno
 
 | Situación (la primera que se cumpla) | Prompt |
 |---|---|
 | Señal de crisis | Mensaje fijo, sin modelo |
-| Empieza la sesión | `diagnostic` |
+| Diagnóstico de la sección | Preguntas del banco, sin modelo |
 | Expresa frustración o cansancio | `risk_alert` |
 | Dice «no sé» o «no entiendo» | `basic_explanation`; si lo repite enseguida, `cognitive_modeling` |
-| Responde una pregunta del diagnóstico | `diagnostic`, hasta 4 preguntas |
 | Pide la respuesta directa | `socratic` |
 | Pide ver cómo se hace | `cognitive_modeling` |
 | Se despide | `metacognitive_closure` |
@@ -36,7 +38,8 @@ Las señales se reconocen por frases explícitas, así que una frase poco común
 
 ## Lo que la guía pide y todavía no existe
 
-- Asignar el nivel a partir del diagnóstico, y subirlo o bajarlo según aciertos y errores (§4.1 y §4.2). Hoy todos empiezan en nivel básico.
+- Subir o bajar el nivel según aciertos y errores después del diagnóstico (§4.2).
+- Un lugar donde el docente revise y valide los bancos de preguntas.
 - Contar errores repetidos y sesiones estancadas, y avisar al docente.
 - Recordar en el saludo lo visto en la sesión anterior (Regla 1).
 - Errores típicos, prerrequisitos y objetivos de los cursos que la guía no cubre. El sistema envía «(sin registrar)»; no los inventa.
@@ -63,6 +66,37 @@ REGLA DEL CURSO: tus explicaciones, preguntas y ejemplos son sobre la materia de
 ```
 
 El nombre de la sección se usa como `{{nombre_modulo}}`. Los errores típicos, prerrequisitos y objetivos salen de la guía (§10 y §11) solo si la sección, la subsección o la unidad tiene el mismo nombre que una unidad de la guía, por ejemplo «Unidad 4 — Funciones». No importan las mayúsculas ni los espacios, pero sí el resto del nombre, incluido el guion largo.
+
+## Diagnóstico inicial
+
+Sigue la §4.1 de la guía, pero lo aplica el código, no el modelo:
+
+- Una vez por estudiante y sección del curso, cuando el banco está listo.
+- Hasta 4 preguntas, de menor a mayor nivel de Bloom: recordar, comprender, aplicar y analizar.
+- Opciones A a C en orden aleatorio: la correcta, la de quien tiene un error típico y otra falsa. D siempre es «No lo sé / nunca he visto esto».
+- Termina en la primera respuesta equivocada, en D o al acabar las preguntas. No informa el nivel. TutorIA agradece y empieza a enseñar desde el error que mostró el estudiante.
+- Si el estudiante escribe otra cosa, TutorIA le responde y retoma la pregunta en un turno posterior. Cuando la pregunta va después de una respuesta de TutorIA, se quita la pregunta final de esa respuesta, para no hacer dos a la vez. Las crisis y la frustración van primero.
+
+**De dónde salen las preguntas.** Si la sección está en la guía, tiene **un solo banco para todas sus unidades**, porque la guía define los errores típicos para la sección completa. El modelo los pone en palabras de un estudiante, sin agregar otros. Los errores y los objetivos de la guía son la referencia principal; el contenido de la unidad abierta es apoyo. Si la sección no está en la guía, cada unidad tiene su banco y el modelo propone hasta 6 errores a partir del contenido. Después revisa por separado cada frase y cada opción, comprueba que las dos opciones falsas no digan lo mismo ni sean afirmaciones verdaderas sobre otra cosa, y descarta las dudosas. Cada banco busca 4 preguntas: si hay menos errores válidos, escribe hasta dos por error, de niveles distintos y sin repetir lo que preguntan, y el mínimo es 2. Si aún faltan, pide otros errores una vez más, **solo en las secciones que la guía no cubre**; en las de la guía usa únicamente los errores documentados, aunque queden 2 o 3 preguntas. **Ningún banco está validado por un docente** (`validated = false`), y un modelo pequeño puede dejar pasar errores.
+
+**Nivel en el curso, provisional.** No afecta a otros cursos. Los dos intermedios usan el texto del extremo más cercano.
+
+| Aciertos antes del primer error | Nivel | Identificador |
+|---|---|---|
+| 0 | Básico | `beginner` |
+| 1 | Intermedio-básico | `intermediate_basic` |
+| 2 o 3 | Intermedio-avanzado | `intermediate_advanced` |
+| 4 | Avanzado | `advanced` |
+
+**Textos fijos, redactados por el equipo técnico.** En las secciones de la guía, «este tema» se cambia por el nombre de la sección:
+
+> ¡Hola! Soy TutorIA, un tutor de inteligencia artificial. Antes de empezar, quiero hacerte unas preguntas cortas sobre este tema. Esto no es un examen ni tiene nota: me ayuda a saber por dónde empezar contigo. Responde con la letra que elijas.
+
+> Gracias. Vamos con la siguiente.
+
+> Cuando quieras, retomemos la pregunta que quedó pendiente.
+
+> ¡Gracias por tus respuestas! Ya sé por dónde podemos empezar.
 
 ## Mensaje fijo de crisis
 
@@ -102,8 +136,10 @@ El estudiante está en NIVEL AVANZADO. Tu función es desafiarlo a pensar más a
 
 ### `diagnostic`
 
+> **No se envía al modelo.** El código sigue estas reglas (ver [Diagnóstico inicial](#diagnóstico-inicial)). El texto se conserva sin cambios.
+
 - **Origen:** Guía §4.1, prompt_diagnostico_inicial_v1, literal. Los datos de cada unidad son los de §10 y §11.
-- **Ajustes del equipo técnico:** Los objetivos del módulo van en una línea propia. En cada turno el sistema agrega qué número de pregunta sigue.
+- **Ajustes del equipo técnico:** Los objetivos del módulo van en una línea propia.
 
 ```text
 Eres TutorIA, un agente docente de la Universidad Tecnológica de Pereira. Vas a aplicar un diagnóstico inicial breve al estudiante antes de comenzar el módulo {{nombre_modulo}}.

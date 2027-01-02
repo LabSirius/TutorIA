@@ -72,6 +72,43 @@ Cualquier otro mensaje de sistema se ignora. Con el curso, TutorIA:
 - Mantiene **una sesión activa por curso** (`sessions.external_course_id`). Si la petición no
   trae curso, continúa la última sesión del estudiante.
 
+## Diagnóstico inicial
+
+Las preguntas salen de un **banco** generado por el modelo local y revisado por él mismo en
+llamadas separadas. Si la sección está en la guía de la Dra. Grajales, hay un banco por curso y
+sección, a partir de los errores y objetivos de la guía. Si no, hay uno por unidad, a partir de
+su contenido. El código hace las
+preguntas y lee las respuestas; el modelo no interviene hasta que termina el diagnóstico.
+
+1. Cuando alguien **abre el chat en una unidad**, TutorIA pide su banco si no existe. Cambiar el
+   contenido de la unidad crea un banco nuevo, salvo en las secciones de la guía. No se generan
+   bancos para las demás unidades.
+2. Un solo trabajo a la vez los genera en segundo plano. Se detiene mientras TutorIA responde a
+   un estudiante y continúa cuando pasan 2 minutos sin mensajes (así la conversación
+   conserva la caché de Ollama: sin ella, la primera palabra tarda unos 65 s, no 10-14 s).
+3. Mientras el banco no está listo, TutorIA responde normalmente. El diagnóstico se ofrece en un
+   turno posterior, una vez por estudiante y sección.
+4. El resultado y el nivel se guardan por estudiante y curso (`course_diagnostics`).
+
+Estado de los bancos:
+
+```bash
+docker exec tutoria_postgres psql -U tutoria -d tutoria -c \
+  "select id, coalesce(names->>'unit_name', names->>'section_name') as tema, status, source, validated,
+          jsonb_array_length(questions) as preguntas, finished_at - started_at as tiempo
+     from diagnostic_banks order by id;"
+```
+
+| `status` | Significado |
+|---|---|
+| `pending` / `running` | En espera / generándose. Si el backend se reinicia, vuelve a empezar |
+| `ready` | Listo: entre 2 y 4 preguntas |
+| `failed` | Quedaron menos de 2 preguntas válidas. `detail` dice qué se rechazó |
+| `skipped` | La unidad tiene menos de 300 caracteres de texto, sin contar sus ejercicios |
+
+Para generar un banco otra vez, borra su fila y abre el chat en esa unidad o sección:
+`delete from diagnostic_banks where id = <id>;`
+
 ## Autenticación
 
 El `API_KEY` del provider en el `config.yml` de Tutor debe ser **igual** a
@@ -125,6 +162,31 @@ que falla dentro de Open edX (`No module named 'mcp'`).
 
 **3. Scope:** profile `tutoria-chat`, service variant `lms`, course
 `course-v1:UTP+V001+2026_07_V1`, UI slot `ai-assist-button`, sin location regex, habilitado.
+
+## Memoria en el portátil de desarrollo
+
+`gemma4:e2b` usa unos 5 GB y Docker tiene 8,7 GB, así que no cabe con todo Open edX encendido:
+Linux cierra el modelo por falta de memoria. Estos tres contenedores pueden quedar apagados
+mientras se prueba el chat:
+
+| Contenedor | Para qué sirve | Qué falta si está apagado |
+|---|---|---|
+| `tutor_local-cms-1` | Studio | No se pueden editar cursos |
+| `tutor_local-cms-worker-1` | Tareas de Studio | No se publican los cambios de los cursos |
+| `tutor_local-lms-worker-1` | Tareas del LMS (correos, notas) | Quedan en espera hasta encenderlo |
+
+Los estudiantes pueden abrir el curso y usar el chat sin ellos.
+
+```bash
+# Apagarlos
+docker stop tutor_local-cms-1 tutor_local-cms-worker-1 tutor_local-lms-worker-1
+
+# Encenderlos de nuevo, por ejemplo para editar un curso. Antes, libera la memoria del modelo
+docker exec tutoria_ollama ollama stop gemma4:e2b
+docker start tutor_local-cms-1 tutor_local-cms-worker-1 tutor_local-lms-worker-1
+```
+
+`tutor local start -d` también los enciende: después, apágalos otra vez antes de usar el chat.
 
 ## Verificación con dos usuarios
 
