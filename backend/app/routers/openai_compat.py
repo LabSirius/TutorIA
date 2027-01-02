@@ -47,6 +47,7 @@ from app.services.chat_service import (
     stream_chat_turn,
 )
 from app.services.course_context import CourseContext, parse_course_context
+from app.services.diagnostic_bank import request_bank
 from app.services.generation_registry import generations
 
 logger = logging.getLogger(__name__)
@@ -241,12 +242,12 @@ async def _run_generation(
 
 
 async def _start_generation(
-    request: ChatCompletionRequest, message: str, header_user_id: str | None = None
+    request: ChatCompletionRequest,
+    message: str,
+    header_user_id: str | None = None,
+    course: CourseContext | None = None,
 ) -> tuple[asyncio.Task, asyncio.Queue]:
     student_id = await _resolve_student_id(header_user_id, request.user)
-    course = parse_course_context(
-        _message_text(m) for m in request.messages if m.role == "system"
-    )
     queue: asyncio.Queue = asyncio.Queue()
     task = await generations.start(
         student_id, lambda: _run_generation(queue, student_id, message, course)
@@ -264,7 +265,10 @@ async def _stop_generation(task: asyncio.Task | None) -> None:
 
 
 async def _stream_completion(
-    request: ChatCompletionRequest, message: str | None, header_user_id: str | None = None
+    request: ChatCompletionRequest,
+    message: str | None,
+    header_user_id: str | None = None,
+    course: CourseContext | None = None,
 ) -> AsyncIterator[str]:
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
@@ -279,7 +283,7 @@ async def _stream_completion(
     else:
         task = None
         try:
-            task, queue = await _start_generation(request, message, header_user_id)
+            task, queue = await _start_generation(request, message, header_user_id, course)
             has_content = False
             while True:
                 if has_content:
@@ -344,9 +348,13 @@ async def chat_completions(
         if message is None:
             raise HTTPException(status_code=400, detail="No user message in messages")
 
+    # Opening the chat is enough to start preparing the unit's diagnostic.
+    course = parse_course_context(_message_text(m) for m in request.messages if m.role == "system")
+    await request_bank(course)
+
     if request.stream:
         return StreamingResponse(
-            _stream_completion(request, message, header_user_id),
+            _stream_completion(request, message, header_user_id, course),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
@@ -358,7 +366,7 @@ async def chat_completions(
     # can cancel this one too; its reply is then the partial text generated so far.
     task = None
     try:
-        task, queue = await _start_generation(request, message, header_user_id)
+        task, queue = await _start_generation(request, message, header_user_id, course)
         await asyncio.wait({task})
     finally:
         await _stop_generation(task)

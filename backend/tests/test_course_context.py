@@ -34,12 +34,15 @@ def _plugin_message(course=TUTORIA_COURSE, **content):
 
 def test_parses_the_plugin_json():
     messages = ["You are a helpful assistant.", _plugin_message()]
-    assert parse_course_context(messages) == CourseContext(**TUTORIA_COURSE, content=UNIT_TEXT)
+    assert parse_course_context(messages) == CourseContext(
+        **TUTORIA_COURSE, content=UNIT_TEXT, unit_id=UNIT["unit_id"], lesson_text=UNIT_TEXT
+    )
 
 
 def test_parses_the_framework_dict_string():
     assert parse_course_context(["You are a helpful assistant.", str(UNIT)]) == CourseContext(
-        course_id=COURSE_ID, unit_name="La mitocondria", content=UNIT_TEXT
+        course_id=COURSE_ID, unit_name="La mitocondria", content=UNIT_TEXT,
+        unit_id=UNIT["unit_id"], lesson_text=UNIT_TEXT,
     )
 
 

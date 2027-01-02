@@ -23,7 +23,13 @@ from app.gateways.openedx_gateway.course_keys import is_valid_course_key
 MAX_COURSE_ID_LENGTH = 255
 _MAX_NAME_LENGTH = 200
 
+_MAX_UNIT_ID_LENGTH = 255
+# Enough for a long unit without crowding the model's context window.
+_MAX_UNIT_TEXT_LENGTH = 6000
+
 _UNIT_ID = re.compile(r"block-v1:([^+]+\+[^+]+\+[^+]+)\+type@")
+# What the framework writes in place of images, videos and the like.
+_EMBEDDED = re.compile(r"^\[Embedded .*\]$", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -34,6 +40,10 @@ class CourseContext:
     subsection_name: str | None = None
     unit_name: str | None = None
     content: str = ""
+    unit_id: str | None = None
+    # The unit's lessons for the diagnostic: not trimmed to the prompt's limit, and
+    # without its exercises, whose options include false statements.
+    lesson_text: str = ""
 
 
 def _clean(value: Any) -> str:
@@ -75,11 +85,24 @@ def _course_id(data: dict, course: dict) -> str | None:
     return course_id
 
 
-def _unit_text(blocks: Any) -> str:
-    """Title and text of each block of the unit, trimmed to COURSE_CONTEXT_MAX_CHARS."""
+def _unit_id(data: dict, course_id: str) -> str | None:
+    """Id of the open unit, if it belongs to the course."""
+    unit_id = data.get("unit_id")
+    if not isinstance(unit_id, str) or _clean(unit_id).split() != [unit_id]:
+        return None
+    match = _UNIT_ID.match(unit_id)
+    if len(unit_id) > _MAX_UNIT_ID_LENGTH or not match or course_id != f"course-v1:{match.group(1)}":
+        return None
+    return unit_id
+
+
+def _unit_text(blocks: Any, exclude_type: str | None = None) -> str:
+    """Title and text of each block of the unit."""
     parts = []
     for block in blocks if isinstance(blocks, list) else []:
         if not isinstance(block, dict):
+            continue
+        if exclude_type is not None and block.get("type") == exclude_type:
             continue
         text = block.get("text") or block.get("transcript_text")
         if isinstance(text, list):  # transcripts can come as a list of lines
@@ -87,7 +110,7 @@ def _unit_text(blocks: Any) -> str:
         if text := _clean(text):
             title = _name(block.get("title"))
             parts.append(f"{title}\n{text}" if title else text)
-    return "\n\n".join(parts)[: max(settings.course_context_max_chars, 0)].rstrip()
+    return "\n\n".join(parts)
 
 
 def parse_course_context(system_messages: Iterable[str]) -> CourseContext | None:
@@ -110,7 +133,13 @@ def parse_course_context(system_messages: Iterable[str]) -> CourseContext | None
             # display_name is the unit's only next to a unit_id.
             unit_name=_name(course.get("unit_name"))
             or (_name(data.get("display_name")) if data.get("unit_id") else None),
-            content=_unit_text(data.get("blocks")),
+            content=_unit_text(data.get("blocks"))[
+                : max(settings.course_context_max_chars, 0)
+            ].rstrip(),
+            unit_id=_unit_id(data, course_id),
+            lesson_text=_EMBEDDED.sub("", _unit_text(data.get("blocks"), exclude_type="problem"))[
+                :_MAX_UNIT_TEXT_LENGTH
+            ].strip(),
         )
     return None
 

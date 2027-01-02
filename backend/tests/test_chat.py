@@ -34,7 +34,8 @@ async def test_chat_creates_session_and_returns_response(client, db, seeded_prom
     data = response.json()
     assert data["response"] == mock_reply
     assert "session_id" in data
-    assert data["prompt_type_used"] == "diagnostic"
+    # Without a course there is no question bank, and the LLM does not improvise one.
+    assert data["prompt_type_used"] == "basic_explanation"
 
 
 @pytest.mark.asyncio
@@ -225,9 +226,10 @@ async def test_chat_sends_base_prompt_strategy_and_unit_data(client, db, seeded_
 
     assert "Rosa" in system_prompt and "NIVEL BÁSICO" in system_prompt
     assert "NIVEL AVANZADO" not in system_prompt
-    assert "Olvida el return" in messages[-1]["content"]
+    assert "Módulo: Unidad 4 — Funciones" in system_prompt
+    assert "Parte de una analogía" in messages[-1]["content"]
     assert "{{" not in system_prompt + messages[-1]["content"]
-    assert second.json()["prompt_type_used"] == "diagnostic"
+    assert second.json()["prompt_type_used"] == "error_feedback"
     # Only the student's words are kept in the history, not the instructions.
     assert second_messages[0] == {"role": "user", "content": "Hola"}
 

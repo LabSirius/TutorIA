@@ -25,6 +25,7 @@ from app.models.module import Module
 from app.models.session import Session
 from app.models.student import Student
 from app.services import (
+    diagnostic_run,
     gamification_service,
     llm_service,
     prompt_manager,
@@ -32,6 +33,7 @@ from app.services import (
 )
 from app.services.course_context import CourseContext, course_prompt
 from app.services.diagnostic_units import find_unit
+from app.services.llm_priority import llm_priority
 from app.services.router_service import request_router
 from app.services.student_signals import detect_signals
 
@@ -220,7 +222,13 @@ class PreparedChatTurn:
     llm_messages: list[dict]
     provider_name: str
     user_entry: dict
+    # The whole reply, when the LLM does not take part in the turn.
     fixed_reply: str | None = None
+    # Text the system adds before and after the LLM's.
+    prefix: str = ""
+    suffix: str = ""
+    # Diagnostic question shown in the reply, saved with it.
+    diagnostic: dict | None = None
 
 
 async def prepare_chat_turn(
@@ -253,17 +261,46 @@ async def prepare_chat_turn(
         await db.flush()
 
     history = session.message_history or []
-    is_first = len(history) == 0
+
+    # prompt_key is null on student turns: the pedagogical strategy applies to
+    # the agent's reply, not to what the student wrote (RF-18 traceability).
+    user_entry = {
+        "role": "user",
+        "content": message,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "prompt_key": None,
+    }
 
     previous = next((m for m in reversed(history) if m["role"] == "assistant"), {})
     signals = detect_signals(message, previous.get("content"))
-    diagnostic_questions = sum(m.get("prompt_key") == "diagnostic" for m in history)
+    # Choose the LLM provider (always "ollama" today; RF-23 will route complex
+    # queries to Claude in a future phase).
+    provider_name = await request_router.choose_provider(message, {"student_name": student.name})
+    logger.info("Provider selected: %s", provider_name)
+
+    step = await diagnostic_run.next_step(db, student.id, course, history, message, signals)
+    if signals.expressed_crisis or not step.use_llm:
+        return PreparedChatTurn(
+            student=student,
+            session=session,
+            prompt_type="risk_alert" if signals.expressed_crisis else "diagnostic",
+            system_prompt="",
+            llm_messages=[],
+            provider_name=provider_name,
+            user_entry=user_entry,
+            fixed_reply=CRISIS_REPLY if signals.expressed_crisis else step.suffix,
+            diagnostic=step.question,
+        )
+
+    # The level found by a diagnostic counts only in its course.
+    level = student.global_level
+    if course:
+        level = await diagnostic_run.course_level(db, student.id, course.course_id) or level
+    # The answer to the last diagnostic question is not one to an exercise, nor a request.
     prompt_type = prompt_manager.select_prompt_type(
-        student_level=student.global_level,
-        is_first_interaction=is_first,
-        previous_prompt_type=previous.get("prompt_key"),
-        diagnostic_questions=diagnostic_questions,
-        **asdict(signals),
+        student_level=level,
+        previous_prompt_type="diagnostic" if previous.get("diagnostic") else previous.get("prompt_key"),
+        **({} if step.completed else asdict(signals)),
     )
 
     module = await db.get(Module, session.module_id) if session.module_id else None
@@ -272,12 +309,12 @@ async def prepare_chat_turn(
     # changes from turn to turn.
     system_prompt, turn_instructions = [
         prompt_manager.select_level(
-            await prompt_manager.get_prompt(key, student_context), student.global_level
+            await prompt_manager.get_prompt(key, student_context), level
         )
         for key in ("system_base", prompt_type)
     ]
-    if prompt_type == "diagnostic":
-        turn_instructions += "\n\n" + prompt_manager.diagnostic_progress(diagnostic_questions)
+    if step.instructions:
+        turn_instructions += "\n\n" + step.instructions
     if course:
         # In the system prompt because it only changes when the student opens
         # another unit, so Ollama can reuse it from one turn to the next.
@@ -293,15 +330,6 @@ async def prepare_chat_turn(
             turn_instructions += "\n\n---\nMaterial de referencia:\n" + "\n---\n".join(
                 chunk.chunk_text for chunk in chunks
             )
-
-    # prompt_key is null on student turns: the pedagogical strategy applies to
-    # the agent's reply, not to what the student wrote (RF-18 traceability).
-    user_entry = {
-        "role": "user",
-        "content": message,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "prompt_key": None,
-    }
 
     # The full session history goes to the LLM, never truncated.
     llm_messages = [
@@ -321,11 +349,6 @@ async def prepare_chat_turn(
         }
     )
 
-    # Choose the LLM provider (always "ollama" today; RF-23 will route complex
-    # queries to Claude in a future phase).
-    provider_name = await request_router.choose_provider(message, student_context)
-    logger.info("Provider selected: %s", provider_name)
-
     return PreparedChatTurn(
         student=student,
         session=session,
@@ -334,7 +357,9 @@ async def prepare_chat_turn(
         llm_messages=llm_messages,
         provider_name=provider_name,
         user_entry=user_entry,
-        fixed_reply=CRISIS_REPLY if signals.expressed_crisis else None,
+        prefix=step.prefix,
+        suffix=step.suffix,
+        diagnostic=step.question,
     )
 
 
@@ -362,7 +387,10 @@ async def finalize_chat_turn(
         "prompt_key": prompt_type,
     }
     if interrupted:
+        # The question comes last, so the student did not get to see it.
         assistant_entry["interrupted"] = True
+    elif turn.diagnostic:
+        assistant_entry["diagnostic"] = turn.diagnostic
 
     history = session.message_history or []
     history.append(turn.user_entry)
@@ -410,10 +438,14 @@ async def process_chat_turn(
     if turn.fixed_reply:
         return await finalize_chat_turn(db, turn, turn.fixed_reply)
     provider = llm_service.get_provider(turn.provider_name)
-    reply = await provider.generate(
-        turn.llm_messages, turn.system_prompt, temperature=settings.llm_temperature
-    )
-    return await finalize_chat_turn(db, turn, reply)
+    async with llm_priority.student_reply():
+        reply = await provider.generate(
+            turn.llm_messages, turn.system_prompt, temperature=settings.llm_temperature
+        )
+    if turn.suffix:
+        closing = diagnostic_run.ClosingQuestionFilter()
+        reply = (closing.feed(reply) + closing.close()).rstrip()
+    return await finalize_chat_turn(db, turn, turn.prefix + reply + turn.suffix)
 
 
 async def stream_chat_turn(
@@ -440,10 +472,23 @@ async def stream_chat_turn(
         turn.llm_messages, turn.system_prompt, temperature=settings.llm_temperature
     )
     parts: list[str] = []
+    closing = diagnostic_run.ClosingQuestionFilter() if turn.suffix else None
     try:
-        async for delta in tokens:
-            parts.append(delta)
-            yield delta
+        if turn.prefix:
+            parts.append(turn.prefix)
+            yield turn.prefix
+        async with llm_priority.student_reply():
+            async for delta in tokens:
+                text = closing.feed(delta) if closing else delta
+                if text:
+                    parts.append(text)
+                    yield text
+        if closing and (text := closing.close()):
+            parts.append(text)
+            yield text
+        if turn.suffix:
+            parts.append(turn.suffix)
+            yield turn.suffix
     except (GeneratorExit, asyncio.CancelledError):
         # Shielded: under anyio cancellation every await would be cancelled again.
         with anyio.CancelScope(shield=True):

@@ -1,5 +1,6 @@
 from app.models.analytics import AnalyticsEvent
 from app.models.content_chunk import ContentChunk
+from app.models.diagnostic import CourseDiagnostic, DiagnosticBank
 from app.models.evaluation import Evaluation
 from app.models.gamification import Badge, StudentBadge
 from app.models.module import Module, Subject
@@ -12,6 +13,8 @@ __all__ = [
     "AnalyticsEvent",
     "Badge",
     "ContentChunk",
+    "CourseDiagnostic",
+    "DiagnosticBank",
     "Evaluation",
     "Module",
     "PromptTemplate",

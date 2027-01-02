@@ -12,7 +12,7 @@ from app.services.prompt_manager import PromptTemplateNotFoundError
 @pytest.mark.parametrize(
     "kwargs,expected",
     [
-        ({"is_first_interaction": True}, "diagnostic"),
+        ({"expressed_crisis": True, "expressed_frustration": True}, "risk_alert"),
         ({"expressed_frustration": True}, "risk_alert"),
         ({"said_dont_know": True}, "basic_explanation"),
         ({"consecutive_errors": 2}, "socratic"),
@@ -26,13 +26,6 @@ def test_select_prompt_type_rules(kwargs, expected):
 
 
 def test_select_prompt_type_precedence():
-    # New-student diagnostic outranks every other signal.
-    assert (
-        prompt_manager.select_prompt_type(
-            is_first_interaction=True, expressed_frustration=True, consecutive_errors=5
-        )
-        == "diagnostic"
-    )
     # Frustration outranks repeated errors.
     assert (
         prompt_manager.select_prompt_type(expressed_frustration=True, consecutive_errors=5)
@@ -166,16 +159,7 @@ def test_select_level_keeps_common_text_and_only_one_level():
     assert prompt_manager.select_level("sin secciones", "advanced") == "sin secciones"
 
 
-def test_diagnostic_continues_until_four_questions_or_dont_know():
-    choose = prompt_manager.select_prompt_type
+def test_the_llm_never_runs_the_diagnostic():
+    # diagnostic_run does; what follows its questions is not an exercise either.
     turn = {"previous_prompt_type": "diagnostic", "answered_question": True}
-    assert choose(**turn, diagnostic_questions=1) == "diagnostic"
-    assert choose(**turn, diagnostic_questions=4) == "basic_explanation"
-    assert choose(**turn, diagnostic_questions=1, said_dont_know=True) == "basic_explanation"
-
-
-def test_crisis_outranks_the_diagnostic():
-    assert (
-        prompt_manager.select_prompt_type(is_first_interaction=True, expressed_crisis=True)
-        == "risk_alert"
-    )
+    assert prompt_manager.select_prompt_type(**turn) == "basic_explanation"

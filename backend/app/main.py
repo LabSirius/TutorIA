@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -10,6 +11,7 @@ from app.gateways.openedx_gateway.sync_service import sync_service
 from app.mcp_server.server import mcp
 from app.routers import admin, analytics, chat, feedback, openai_compat, sessions, students
 from app.services import prompt_manager
+from app.services.diagnostic_bank import bank_worker
 from app.services.embedding_client import EmbeddingModelUnavailableError
 from app.services.rag_service import embedding_client
 from app.services.router_service import request_router
@@ -86,12 +88,18 @@ async def lifespan(app: FastAPI):
         )
     app.state.scheduler = scheduler
 
+    # Generates the diagnostic question banks the chats ask for, in the background.
+    bank_job = asyncio.create_task(bank_worker.run())
+
     # MCP streamable-HTTP session manager (Fase 3.II). FastAPI does not run the
     # lifespan of mounted sub-apps, so /mcp only works while this is running.
     async with mcp.session_manager.run():
         logger.info("MCP server mounted at /mcp (streamable HTTP).")
         yield
 
+    # A bank left halfway is generated again at the next start.
+    bank_job.cancel()
+    await asyncio.wait({bank_job})
     if scheduler is not None:
         scheduler.shutdown(wait=False)
     await engine.dispose()
